@@ -13,7 +13,7 @@ from bpy.props import (
     PointerProperty,
     StringProperty,
 )
-from bpy.types import Operator, Panel, PropertyGroup
+from bpy.types import Operator, PropertyGroup
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Matrix, Vector
 
@@ -1037,6 +1037,15 @@ def _on_render_complete_auto_sync(scene, depsgraph=None):
 # Property Group
 # ---------------------------------------------------------------------------
 
+# Newer Blender versions warn about "//" paths unless the property opts in;
+# Blender 4.2 does not know the option yet.
+_PATH_OPTIONS = (
+    {"PATH_SUPPORTS_BLEND_RELATIVE"}
+    if "is_path_supports_blend_relative" in bpy.types.Property.bl_rna.properties
+    else set()
+)
+
+
 class AEBRIDGE_PG_SceneSettings(PropertyGroup):
     comp_name: StringProperty(
         name="Comp Name",
@@ -1165,6 +1174,7 @@ class AEBRIDGE_PG_SceneSettings(PropertyGroup):
         description="Destination path for the generated ExtendScript file ($SCENE inserts the scene name)",
         subtype="FILE_PATH",
         default="//ae_bridge/$SCENE_ae_bridge.jsx",
+        options=_PATH_OPTIONS,
     )
     auto_sync_on_render: BoolProperty(
         name="Auto-Export After Render",
@@ -1271,95 +1281,70 @@ class AEBRIDGE_OT_OpenExportFolder(Operator):
 # UI Panels
 # ---------------------------------------------------------------------------
 
-class AEBRIDGE_PT_MainPanel(Panel):
-    bl_label = "After Effects 3D Bridge"
-    bl_idname = "AEBRIDGE_PT_MainPanel"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "AE Bridge"
+def draw(layout, context, fold):
+    scene = context.scene
+    settings = scene.ae_3d_bridge
+    layout.row().prop(settings, "export_scope", expand=True)
+    objs = collect_export_objects(scene, context.view_layer, settings)
+    found = [(sum(o.type == kind for o in objs), name) for kind, name in
+             (("CAMERA", "camera"), ("LIGHT", "light"), ("EMPTY", "null"), ("MESH", "solid"))]
+    n_cloners = len(selected_cloners(context.view_layer, settings))
+    col = layout.column(align=True)
+    col.scale_y = 1.4
+    col.operator("ae_3d_bridge.export_jsx", text="Export to After Effects", icon="EXPORT")
+    col = layout.column(align=True)
+    if any(n for n, _name in found):
+        col.label(text=", ".join(f"{n} {name}{'s' if n != 1 else ''}" for n, name in found if n), icon="CHECKMARK")
+    elif not n_cloners:
+        col.label(text="Nothing to export yet", icon="INFO")
+    if n_cloners:
+        col.label(text=f"Clones of {n_cloners} Cloner{'s' if n_cloners != 1 else ''}, as nulls", icon="MOD_ARRAY")
+    if settings.last_exported_path:
+        row = layout.row(align=True)
+        row.operator("ae_3d_bridge.copy_jsx_path", text="Copy Path", icon="COPYDOWN")
+        row.operator("ae_3d_bridge.open_export_folder", text="Open Folder", icon="FILE_FOLDER")
 
-    def draw(self, context):
-        layout = self.layout
-        scene = context.scene
-        settings = scene.ae_3d_bridge
-
-        # Selection & Scope Box
-        box = layout.box()
-        box.label(text="Scene Elements", icon="OUTLINER_OB_CAMERA")
-        box.row().prop(settings, "export_scope", expand=True)
-
+    body = fold(layout, "ae_what", "What to Export", "OUTLINER_OB_CAMERA")
+    if body:
         if settings.export_scope == "SELECTED":
-            box.prop(settings, "always_include_camera")
-        box.prop(settings, "export_meshes_as_solids")
-        row = box.row(align=True)
+            body.prop(settings, "always_include_camera")
+        body.prop(settings, "export_meshes_as_solids")
+        row = body.row(align=True)
         row.prop(settings, "export_clones", text="Clones")
         sub = row.row(align=True)
         sub.enabled = settings.export_clones
         sub.prop(settings, "clone_limit", text="Max")
-
-        objs = collect_export_objects(scene, context.view_layer, settings)
-        cam_cnt = sum(1 for o in objs if o.type == "CAMERA")
-        lgt_cnt = sum(1 for o in objs if o.type == "LIGHT")
-        null_cnt = sum(1 for o in objs if o.type == "EMPTY")
-        solid_cnt = sum(1 for o in objs if o.type == "MESH")
-        box.label(
-            text=f"Ready: {cam_cnt} Cam, {lgt_cnt} Light, {null_cnt} Null, {solid_cnt} Solid",
-            icon="CHECKMARK" if objs else "INFO",
-        )
-        n_cloners = len(selected_cloners(context.view_layer, settings))
-        if n_cloners:
-            box.label(text=f"+ clones of {n_cloners} Cloner(s) as nulls", icon="MOD_ARRAY")
-
-        # Composition & Scale Settings
-        box = layout.box()
-        box.label(text="Composition & Scale", icon="RENDER_RESULT")
+    body = fold(layout, "ae_size", "Size & Timing", "TIME")
+    if body:
         try:
-            box.prop(settings, "comp_name", text="Comp", placeholder=scene.name)
+            body.prop(settings, "comp_name", text="Comp", placeholder=scene.name)
         except TypeError:
-            box.prop(settings, "comp_name", text="Comp")
-        col = box.column(align=True)
+            body.prop(settings, "comp_name", text="Comp")
+        col = body.column(align=True)
         col.prop(settings, "world_scale")
         col.prop(settings, "light_intensity_scale")
-
-        box.prop(settings, "use_scene_range")
+        body.prop(settings, "use_scene_range")
         if not settings.use_scene_range:
-            row = box.row(align=True)
+            row = body.row(align=True)
             row.prop(settings, "custom_frame_start")
             row.prop(settings, "custom_frame_end")
-        box.prop(settings, "frame_step")
-
-        # Camera rig, keys and 2D helpers
-        box = layout.box()
-        box.label(text="Camera Rig & Keyframes", icon="CON_CAMERASOLVER")
-        box.prop(settings, "preserve_hierarchy")
-        box.prop(settings, "export_lens_shift")
-        box.prop(settings, "reduce_keyframes")
-        box.prop(settings, "export_screen_nulls")
-
-        # Render passes
-        box = layout.box()
-        box.label(text="Render Passes", icon="RENDERLAYERS")
-        box.prop(settings, "build_pass_comp")
+        body.prop(settings, "frame_step")
+    body = fold(layout, "ae_camera", "Camera & Keyframes", "CON_CAMERASOLVER")
+    if body:
+        for name in ("preserve_hierarchy", "export_lens_shift", "reduce_keyframes", "export_screen_nulls"):
+            body.prop(settings, name)
+    body = fold(layout, "ae_passes", "Render Passes", "RENDERLAYERS")
+    if body:
+        body.prop(settings, "build_pass_comp")
         if settings.build_pass_comp:
-            box.row().prop(settings, "pass_source", expand=True)
+            body.row().prop(settings, "pass_source", expand=True)
             if settings.pass_source == "FOLDER":
-                box.prop(settings, "passes_dir", text="")
-            box.operator("ae_3d_bridge.scan_passes", icon="VIEWZOOM")
-
-        # Output & Auto-Sync
-        box = layout.box()
-        box.label(text="Output Script (.jsx)", icon="FILE_SCRIPT")
-        box.prop(settings, "export_path", text="")
-        box.prop(settings, "auto_sync_on_render")
-
-        col = layout.column(align=True)
-        col.scale_y = 1.4
-        col.operator("ae_3d_bridge.export_jsx", text="Export After Effects (.jsx)", icon="EXPORT")
-
-        if settings.last_exported_path:
-            row = layout.row(align=True)
-            row.operator("ae_3d_bridge.copy_jsx_path", icon="COPYDOWN")
-            row.operator("ae_3d_bridge.open_export_folder", icon="FILE_FOLDER")
+                body.prop(settings, "passes_dir", text="")
+            body.operator("ae_3d_bridge.scan_passes", icon="VIEWZOOM")
+    body = fold(layout, "ae_file", "Script File", "FILE_SCRIPT")
+    if body:
+        body.prop(settings, "export_path", text="")
+        body.prop(settings, "auto_sync_on_render")
 
 
 # ---------------------------------------------------------------------------
@@ -1372,7 +1357,6 @@ CLASSES = (
     AEBRIDGE_OT_ScanPasses,
     AEBRIDGE_OT_CopyJSXPath,
     AEBRIDGE_OT_OpenExportFolder,
-    AEBRIDGE_PT_MainPanel,
 )
 
 

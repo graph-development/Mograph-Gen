@@ -12,7 +12,7 @@ from bpy.types import Menu, Operator
 
 
 def _op(category, name):
-    """An operator from a Motion Forge tool, or None when that tool is switched off."""
+    """An operator from a Mograph Gen tool, or None when that tool is switched off."""
     group = getattr(bpy.ops, category, None)
     if group is None:
         return None
@@ -76,7 +76,7 @@ PEACH = (0.98, 0.78, 0.68)
 def starter_cloner(context):
     create = _op("procedural_cloner", "create_cloner")
     if create is None:
-        return "Turn on Procedural Cloner in Preferences first"
+        return "Turn on Cloner in Preferences first"
     from .modules import procedural_cloner as pc
 
     bpy.ops.mesh.primitive_cube_add(size=0.6, location=(0, 0, 0))
@@ -91,8 +91,9 @@ def starter_cloner(context):
     pc.set_input(mod, "Grid Spacing", (0.8, 0.8, 0.8))
     pc.set_input(mod, "Effector Position", (0.0, 0.0, 1.2))
     pc.set_input(mod, "Effector Scale", (0.5, 0.5, 0.5))
-    _op("procedural_cloner", "add_falloff_gizmo")()
+    _op("procedural_cloner", "field_action")(action="ADD", shape="SPHERE")
     gizmo = context.active_object
+    pc.set_input(mod, "Falloff Radius", 3.0)
     _key(gizmo, "location", 1, (-5.0, -2.0, 0.0))
     _key(gizmo, "location", 120, (5.0, 2.0, 0.0))
     pc.set_input(mod, "Random Enable", True)
@@ -100,73 +101,13 @@ def starter_cloner(context):
     _camera(context, (9.0, -9.0, 7.0), lens=40)
     _sun(context)
     _select_only(context, cloner)
-    return "Play the timeline: the falloff gizmo sweeps across the grid"
-
-
-def starter_loft(context):
-    create = _op("parametric_loft", "create_loft")
-    if create is None:
-        return "Turn on Parametric Loft in Preferences first"
-    rings = []
-    for z, r in ((0.0, 0.9), (0.6, 1.3), (1.6, 0.6), (2.4, 0.75)):
-        bpy.ops.curve.primitive_bezier_circle_add(radius=r, location=(0, 0, z))
-        rings.append(context.active_object)
-    _select_only(context, *rings)
-    create()
-    loft = context.active_object
-    cfg = loft.parametric_loft
-    cfg.cap_end = False
-    cfg.thickness = 0.04
-    cfg.twist_angle = math.radians(30)
-    loft.data.materials.append(_material("Vase", PEACH, 0.2))
-    _camera(context, (6.0, -6.0, 4.0), (0, 0, 1.2), lens=45)
-    _sun(context)
-    _select_only(context, loft)
-    return "Select a ring curve and scale or move it: the vase follows"
-
-
-def starter_splines(context):
-    create = _op("spline_generators", "create_generator")
-    if create is None:
-        return "Turn on Spline Generators in Preferences first"
-    # Wine-glass profile for the Lathe
-    cu = bpy.data.curves.new("Glass Profile", "CURVE")
-    cu.dimensions = "3D"
-    sp = cu.splines.new("POLY")
-    pts = [(0.0, 0, 0.0), (0.7, 0, 0.0), (0.08, 0, 0.1), (0.08, 0, 1.0), (0.6, 0, 1.4), (0.7, 0, 2.2)]
-    sp.points.add(len(pts) - 1)
-    for p, co in zip(sp.points, pts):
-        p.co = (*co, 1.0)
-    prof = bpy.data.objects.new("Glass Profile", cu)
-    context.collection.objects.link(prof)
-    prof.location = (-2.0, 0, 0)
-    _select_only(context, prof)
-    create(mode="LATHE")
-    glass = context.active_object
-    glass.data.materials.append(_material("Glass", PEACH, 0.05))
-    # A sweep that draws itself on
-    bpy.ops.curve.primitive_bezier_curve_add(location=(1.5, 0, 0.5))
-    path = context.active_object
-    path.scale = (1.5, 1.5, 1.5)
-    _select_only(context, path)
-    create(mode="SWEEP")
-    sweep = context.active_object
-    sweep.data.materials.append(_material("Stroke", ORANGE))
-    cfg = sweep.spline_generator
-    cfg.sweep_end_growth = 0.0
-    cfg.keyframe_insert("sweep_end_growth", frame=1)
-    cfg.sweep_end_growth = 1.0
-    cfg.keyframe_insert("sweep_end_growth", frame=60)
-    _camera(context, (0.0, -8.0, 3.0), (0, 0, 0.8), lens=40)
-    _sun(context)
-    _select_only(context, glass)
-    return "A lathed glass, and a sweep that grows over frames 1-60"
+    return "Play the timeline: the field moves across the grid"
 
 
 def starter_fracture(context):
     shatter = _op("procedural_fracture", "shatter_mesh")
     if shatter is None:
-        return "Turn on Voronoi Fracture in Preferences first"
+        return "Turn on Fracture in Preferences first"
     bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3, radius=1.5)
     ball = context.active_object
     ball.data.materials.append(_material("Shell", PEACH))
@@ -188,12 +129,12 @@ def starter_product(context):
     rig = _op("motion_camera_rig", "create_rig")
     light = _op("studio_light_rig", "spawn_light")
     if rig is None or light is None:
-        return "Turn on Camera Rig and Studio Lights in Preferences first"
+        return "This scene needs the Camera Gen and Light Gen add-ons"
     context.scene.render.engine = "CYCLES"
     bpy.ops.mesh.primitive_plane_add(size=30)
     floor = context.active_object
     floor.data.materials.append(_material("Floor", (0.05, 0.05, 0.06), 0.6))
-    bpy.ops.mesh.primitive_monkey_add(location=(0, 0, 1.0))
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=128, ring_count=64, radius=1, location=(0, 0, 1))
     hero = context.active_object
     bpy.ops.object.shade_smooth()
     hero.data.materials.append(_material("Hero", ORANGE, 0.25))
@@ -221,8 +162,8 @@ def starter_product(context):
 def starter_takes(context):
     add = _op("take_system", "add_take")
     if add is None:
-        return "Turn on Take Manager in Preferences first"
-    bpy.ops.mesh.primitive_monkey_add(location=(0, 0, 1))
+        return "Turn on Takes in Preferences first"
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=128, ring_count=64, radius=1, location=(0, 0, 1))
     bpy.ops.object.shade_smooth()
     hero = context.active_object
     bpy.ops.mesh.primitive_plane_add(size=20)
@@ -250,14 +191,89 @@ def starter_takes(context):
             item.energy = sun_power if item.obj == sun else lamp_power
     settings.active_index = 0
     _select_only(context, hero)
-    return "Three Takes: click one in the Takes panel to switch camera and lighting"
+    return "Three Takes: click one in the Scene tab to switch camera and lighting"
+
+
+def _grid(context, color, count=(7, 7), size=0.6):
+    from .modules import procedural_cloner as pc
+    bpy.ops.mesh.primitive_cube_add(size=size)
+    context.active_object.data.materials.append(_material("Clone Color", color))
+    bpy.ops.procedural_cloner.create_cloner()
+    cloner = context.active_object
+    cloner.procedural_cloner.mode = "GRID"
+    mod = pc.get_cloner_modifier(cloner)
+    for axis, n in zip("XY", count):
+        pc.set_input(mod, f"Grid Count {axis}", n)
+    pc.set_input(mod, "Grid Spacing", (size * 1.35,) * 3)
+    return cloner
+
+
+def starter_in_out(context):
+    if _op("mograph_in_out", "apply") is None or _op("procedural_cloner", "create_cloner") is None:
+        return "Turn on Cloner and In and Out in Preferences first"
+    cloner = _grid(context, PEACH)
+    context.view_layer.update()
+    bpy.ops.mograph_in_out.apply(style="POP", when="BOTH")
+    s = cloner.mograph_in_out
+    s.order, s.stagger = "CENTER", 0.8
+    context.scene.frame_set(14)                    # frame 1 is still empty
+    _camera(context, (8.0, -8.0, 7.0), lens=45)
+    _sun(context)
+    _select_only(context, cloner)
+    return "Play the timeline: the clones pop in from the center and leave again"
+
+
+def starter_bend(context):
+    if _op("deformers", "add") is None:
+        return "Turn on Deformers in Preferences first"
+    from .modules import procedural_cloner as pc
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    bar = context.active_object
+    for v in bar.data.vertices:
+        v.co.x, v.co.y, v.co.z = v.co.x * 0.7, v.co.y * 0.7, v.co.z * 5
+    bar.data.materials.append(_material("Bar", ORANGE))
+    context.view_layer.update()
+    bpy.ops.deformers.add(kind="BEND")
+    mod = bar.modifiers["MF Bend"]
+    holder, prop = pc._input_holder(mod, pc._ident(mod.node_group, "Angle"))
+    for frame, angle in ((1, 0.0), (60, 180.0), (120, 0.0)):
+        pc.set_input(mod, "Angle", math.radians(angle))
+        holder.keyframe_insert(prop, frame=frame)
+    _camera(context, (0.0, -14.0, 1.5), lens=50)
+    _sun(context)
+    _select_only(context, bar)
+    return "Play the timeline: a plain cube bends smoothly, Auto Subdivide does the cutting"
+
+
+def starter_loop(context):
+    if None in (_op("mograph_trails", "add"), _op("mograph_loop", "make")):
+        return "Turn on Trails and Perfect Loop in Preferences first"
+    balls = []
+    for k, color in enumerate((ORANGE, PEACH)):
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=0.35)
+        bpy.ops.object.shade_smooth()
+        ball = context.active_object
+        ball.data.materials.append(_material("Ball", color))
+        for i, (x, y, z) in enumerate(((-3, 0, 0), (0, 2, 1.6), (3, 0, 0), (0, -2, -1.6))):
+            _key(ball, "location", 1 + i * 30, (x, y, z) if k == 0 else (-x, -y, z))
+        balls.append(ball)
+    for ball in balls:
+        _select_only(context, ball)
+        bpy.ops.mograph_trails.add(kind="TRACER")
+        bpy.ops.mograph_trails.add(kind="ECHO")
+    bpy.ops.mograph_loop.make(scope="SCENE")
+    _camera(context, (7.0, -9.0, 5.0), lens=45)
+    _sun(context)
+    _select_only(context, balls[0])
+    return "Play the timeline: two balls with trails, looping with no jump"
 
 
 STARTERS = (
-    ("CLONER", "Cloner + Falloff", "Grid cloner with an animated falloff gizmo", "MOD_ARRAY", starter_cloner),
+    ("CLONER", "Cloner + Field", "Grid cloner with a moving field", "MOD_ARRAY", starter_cloner),
+    ("IN_OUT", "Pop In and Out", "Clones that pop in from the center and leave again", "ACTION", starter_in_out),
+    ("BEND", "Bending Bar", "A plain cube that bends smoothly", "MOD_SIMPLEDEFORM", starter_bend),
+    ("LOOP", "Endless Trails", "Two moving balls with trails, in a perfect loop", "FILE_REFRESH", starter_loop),
     ("FRACTURE", "Fracture Blast", "Shattered sphere with a gizmo passing through", "MOD_EXPLODE", starter_fracture),
-    ("LOFT", "Loft Vase", "A vase lofted through four ring curves", "SURFACE_NSURFACE", starter_loft),
-    ("SPLINES", "Lathe + Sweep", "A lathed glass and a sweep that draws itself on", "CURVE_BEZCURVE", starter_splines),
     ("PRODUCT", "Product Turntable", "Camera rig orbit with softbox and rim light", "CAMERA_DATA", starter_product),
     ("TAKES", "Takes Demo", "Three Takes with different cameras and lighting", "RENDER_ANIMATION", starter_takes),
 )
@@ -302,6 +318,8 @@ class MOTIONFORGE_MT_Starters(Menu):
     def draw(self, _context):
         layout = self.layout
         for key, label, _desc, icon, _fn in STARTERS:
+            if key == "PRODUCT" and None in (_op("motion_camera_rig", "create_rig"), _op("studio_light_rig", "spawn_light")):
+                continue  # needs the rig from Camera Gen and the lights from Light Gen
             layout.operator("motion_forge.starter_scene", text=label, icon=icon).starter = key
 
 

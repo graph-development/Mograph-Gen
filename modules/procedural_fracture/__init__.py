@@ -3,6 +3,7 @@ import math
 import random
 import bpy
 import bmesh
+from bpy.app.handlers import persistent
 from bpy.props import (
     BoolProperty,
     FloatProperty,
@@ -10,7 +11,7 @@ from bpy.props import (
     IntProperty,
     PointerProperty,
 )
-from bpy.types import Operator, Panel, PropertyGroup
+from bpy.types import Operator, PropertyGroup
 from mathutils import Vector
 
 
@@ -357,6 +358,35 @@ def drive_modifier_inputs(obj, mod, pairs):
             var.targets[0].data_path = f"{path}[{i}]" if size else path
 
 
+def drop_drivers(obj, before=False):
+    """Take away the drivers of a modifier that is gone (applied, deleted, converted to a plain mesh).
+    Left behind, Blender warns about an invalid driver for each of them. before: it is about to go."""
+    ad = obj.animation_data
+    if ad is None or not ad.drivers or (MODIFIER_NAME in obj.modifiers and not before):
+        return
+    for fc in [fc for fc in ad.drivers if fc.data_path.startswith(f'modifiers["{MODIFIER_NAME}"]')]:
+        ad.drivers.remove(fc)
+
+
+@persistent
+def _on_depsgraph_update(_scene, depsgraph):
+    for update in depsgraph.updates:
+        if isinstance(update.id, bpy.types.Object):
+            obj = update.id.original
+            if obj.animation_data and obj.is_editable:
+                drop_drivers(obj)
+
+
+@persistent
+def _on_load_post(*_args):
+    for obj in bpy.data.objects:
+        if obj.is_editable:
+            drop_drivers(obj)
+
+
+_HANDLERS = ((bpy.app.handlers.depsgraph_update_post, _on_depsgraph_update), (bpy.app.handlers.load_post, _on_load_post))
+
+
 def sync_fracture_modifier(obj):
     if not obj or not hasattr(obj, "procedural_fracture"):
         return
@@ -505,7 +535,7 @@ class FRACTURE_PG_ObjectSettings(PropertyGroup):
     )
     shrink_scale: FloatProperty(
         name="Scale Delta",
-        description="Set to -1.0 to shrink chunks to zero inside the falloff",
+        description="Size of the pieces inside the falloff: 1 shrinks them to nothing, below 0 makes them bigger",
         default=0.0,
         min=-1.0,
         max=2.0,
@@ -529,7 +559,7 @@ class FRACTURE_PG_ObjectSettings(PropertyGroup):
 
 def _find_active_fractured(context):
     obj = context.active_object
-    if obj and obj.procedural_fracture.is_fractured:
+    if obj and obj.procedural_fracture.is_fractured and MODIFIER_NAME in obj.modifiers:
         return obj
     return None
 
@@ -672,6 +702,7 @@ class FRACTURE_OT_BakeRigidBodies(Operator):
         cfg.realize_chunks = True
         sync_fracture_modifier(obj)
 
+        drop_drivers(obj, before=True)
         if MODIFIER_NAME in obj.modifiers:
             bpy.ops.object.modifier_apply(modifier=MODIFIER_NAME)
         cfg.is_fractured = False
@@ -698,83 +729,44 @@ class FRACTURE_OT_BakeRigidBodies(Operator):
 # UI Panels
 # ---------------------------------------------------------------------------
 
-class FRACTURE_PT_MainPanel(Panel):
-    bl_label = "Voronoi Fracture"
-    bl_idname = "FRACTURE_PT_MainPanel"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Fracture"
+def draw(layout, context, fold):
+    obj = context.active_object
+    if not obj or obj.type != "MESH":
+        layout.label(text="Select a mesh to break", icon="INFO")
+        return
+    cfg = obj.procedural_fracture
+    done = _find_active_fractured(context) is not None
+    col = layout.column(align=True)
+    col.prop(cfg, "piece_count")
+    col.prop(cfg, "cell_gap")
+    col.prop(cfg, "shatter_seed")
+    row = layout.row(align=True)
+    row.prop(cfg, "use_impact_focus")
+    if cfg.use_impact_focus:
+        row.prop(cfg, "impact_object", text="")
+    row = layout.row()
+    row.scale_y = 1.3
+    row.operator("procedural_fracture.shatter_mesh", text="Fracture Again" if done else "Fracture", icon="MOD_EXPLODE")
+    if not done:
+        return
 
-    def draw(self, context):
-        layout = self.layout
-        obj = context.active_object
-
-        if not obj or obj.type != "MESH":
-            box = layout.box()
-            box.label(text="Select a Mesh object to fracture.", icon="INFO")
-            return
-
-        cfg = obj.procedural_fracture
-
-        box = layout.box()
-        box.label(text="Voronoi Cell Shatter", icon="MOD_EXPLODE")
-        col = box.column(align=True)
-        col.prop(cfg, "piece_count")
-        col.prop(cfg, "shatter_seed")
-        col.prop(cfg, "cell_gap")
-
-        box.prop(cfg, "use_impact_focus")
-        if cfg.use_impact_focus:
-            box.prop(cfg, "impact_object", text="Impact")
-
-        row = box.row()
-        row.scale_y = 1.3
-        btn_text = "Re-Fracture Mesh" if cfg.is_fractured else "Fracture Selected Mesh"
-        row.operator("procedural_fracture.shatter_mesh", text=btn_text, icon="MOD_BUILD")
-
-
-class FRACTURE_PT_FalloffEffector(Panel):
-    bl_label = "Falloff Destruction Effector"
-    bl_idname = "FRACTURE_PT_FalloffEffector"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Fracture"
-    bl_parent_id = "FRACTURE_PT_MainPanel"
-
-    @classmethod
-    def poll(cls, context):
-        return _find_active_fractured(context) is not None
-
-    def draw_header(self, context):
-        cfg = _find_active_fractured(context).procedural_fracture
-        self.layout.prop(cfg, "enable_falloff", text="")
-
-    def draw(self, context):
-        layout = self.layout
-        cfg = _find_active_fractured(context).procedural_fracture
-        layout.enabled = cfg.enable_falloff
-
-        row = layout.row(align=True)
+    box = layout.box()
+    box.prop(cfg, "enable_falloff", text="Blast by a Falloff")
+    if cfg.enable_falloff:
+        row = box.row(align=True)
         row.prop(cfg, "falloff_gizmo", text="Gizmo")
         row.operator("procedural_fracture.add_falloff_gizmo", text="", icon="SPHERE")
-
-        col = layout.column(align=True)
+        col = box.column(align=True)
         col.prop(cfg, "falloff_radius")
         col.prop(cfg, "falloff_softness")
         col.prop(cfg, "invert_falloff", toggle=True)
-
-        layout.separator()
-        layout.prop(cfg, "radial_push")
-        layout.row().prop(cfg, "directional_offset", text="Offset")
-        layout.row().prop(cfg, "tumble_rotation", text="Tumble")
-        col = layout.column(align=True)
+        box.prop(cfg, "radial_push")
+        box.row().prop(cfg, "directional_offset", text="Offset")
+        box.row().prop(cfg, "tumble_rotation", text="Tumble")
+        col = box.column(align=True)
         col.prop(cfg, "shrink_scale", text="Shrink")
         col.prop(cfg, "tumble_seed", text="Tumble Seed")
-
-        layout.separator()
-        row = layout.row()
-        row.scale_y = 1.25
-        row.operator("procedural_fracture.bake_rigid_bodies", icon="RIGID_BODY")
+    layout.operator("procedural_fracture.bake_rigid_bodies", icon="RIGID_BODY")
 
 
 # ---------------------------------------------------------------------------
@@ -786,8 +778,6 @@ CLASSES = (
     FRACTURE_OT_ShatterMesh,
     FRACTURE_OT_AddFalloffGizmo,
     FRACTURE_OT_BakeRigidBodies,
-    FRACTURE_PT_MainPanel,
-    FRACTURE_PT_FalloffEffector,
 )
 
 
@@ -796,9 +786,14 @@ def register():
         bpy.utils.register_class(cls)
 
     bpy.types.Object.procedural_fracture = PointerProperty(type=FRACTURE_PG_ObjectSettings)
+    for handlers, function in _HANDLERS:
+        handlers.append(function)
 
 
 def unregister():
+    for handlers, function in _HANDLERS:
+        if function in handlers:
+            handlers.remove(function)
     if hasattr(bpy.types.Object, "procedural_fracture"):
         del bpy.types.Object.procedural_fracture
 

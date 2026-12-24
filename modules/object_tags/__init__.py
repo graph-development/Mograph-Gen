@@ -13,7 +13,7 @@ from bpy.props import (
     PointerProperty,
     StringProperty,
 )
-from bpy.types import Menu, Operator, Panel, PropertyGroup
+from bpy.types import Menu, Operator, PropertyGroup
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from bpy_extras.view3d_utils import location_3d_to_region_2d
 from mathutils import Vector
@@ -563,19 +563,19 @@ def empty_snapshot(obj):
 
 TAG_DEFS = {
     "PROTECTION": {
-        "label": "Protection Tag", "short": "Protection", "badge": "Lock", "icon": "LOCKED",
+        "label": "Protection", "short": "Protection", "badge": "Lock", "icon": "LOCKED",
         "has": "has_protection_tag",
         "description": "Lock transforms and viewport selection",
         **PROTECTION, "init": init_protection,
     },
     "COMPOSITING": {
-        "label": "Compositing Tag", "short": "Compositing", "badge": "Comp", "icon": "RENDERLAYERS",
+        "label": "Compositing", "short": "Compositing", "badge": "Comp", "icon": "RENDERLAYERS",
         "has": "has_compositing_tag",
         "description": "Control ray visibility and matte passes",
         **COMPOSITING, "init": COMPOSITING["capture"],
     },
     "LOOKAT": {
-        "label": "Look-At Tag", "short": "Look-At", "badge": "Aim", "icon": "CON_TRACKTO",
+        "label": "Look-At", "short": "Look-At", "badge": "Aim", "icon": "CON_TRACKTO",
         "has": "has_lookat_tag",
         "description": "Aim the object at a target with a tracking constraint",
         "fields": ("lookat_method", "track_axis", "up_axis", "lookat_influence", "lookat_target"),
@@ -583,19 +583,19 @@ TAG_DEFS = {
         "snapshot": empty_snapshot, "restore": no_op, "reset": no_op, "cleanup": cleanup_lookat,
     },
     "DISPLAY": {
-        "label": "Viewport Display Tag", "short": "Display", "badge": "Disp", "icon": "SHADING_WIRE",
+        "label": "Viewport Display", "short": "Display", "badge": "Disp", "icon": "SHADING_WIRE",
         "has": "has_display_tag",
         "description": "Override how the object is drawn in the viewport",
         **DISPLAY, "init": DISPLAY["capture"],
     },
     "LIGHTLINK": {
-        "label": "Light Linking Tag", "short": "Light Link", "badge": "Link", "icon": "LIGHT",
+        "label": "Light Linking", "short": "Light Link", "badge": "Link", "icon": "LIGHT",
         "has": "has_lightlink_tag",
         "description": "Choose which objects this light lights and which block its shadows",
         **LIGHTLINK, "init": LIGHTLINK["capture"],
     },
     "PERF": {
-        "label": "Performance Tag", "short": "Performance", "badge": "Perf", "icon": "MODIFIER",
+        "label": "Performance", "short": "Performance", "badge": "Perf", "icon": "MODIFIER",
         "has": "has_perf_tag",
         "description": "Turn heavy modifiers off in the viewport only, so they still render",
         "fields": ("perf_hide_heavy", "perf_limit_subdiv", "perf_subdiv_cap"),
@@ -603,19 +603,19 @@ TAG_DEFS = {
         "snapshot": snapshot_perf, "restore": restore_perf, "reset": reset_perf,
     },
     "MOTION": {
-        "label": "Motion Blur Tag", "short": "Motion Blur", "badge": "Blur", "icon": "ONIONSKIN_ON",
+        "label": "Motion Blur", "short": "Motion Blur", "badge": "Blur", "icon": "ONIONSKIN_ON",
         "has": "has_motion_tag",
         "description": "Per-object Cycles motion blur",
         **MOTION, "init": MOTION["capture"],
     },
     "RENDERVIS": {
-        "label": "Visibility Tag", "short": "Visibility", "badge": "Vis", "icon": "HIDE_OFF",
+        "label": "Visibility", "short": "Visibility", "badge": "Vis", "icon": "HIDE_OFF",
         "has": "has_rendervis_tag",
         "description": "Viewport-only guides and render-only proxies",
         **RENDERVIS, "init": RENDERVIS["capture"],
     },
     "NOTE": {
-        "label": "Note Tag", "short": "Note", "badge": "Note", "icon": "TEXT",
+        "label": "Note", "short": "Note", "badge": "Note", "icon": "TEXT",
         "has": "has_note_tag",
         "description": "Leave a note, status and color label for the team",
         "fields": ("note_text", "note_status", "note_color"),
@@ -1863,266 +1863,158 @@ def draw_tag_footer(layout, tag_type):
     op.tag_type = tag_type
 
 
-class TagSubPanel:
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Tags"
-    bl_parent_id = "TAGS_PT_MainPanel"
-    tag_type = ""
+def _draw_protection(context, layout, obj, tags):
+    row = layout.row(align=True)
+    op = row.operator("object_tags.set_protection_preset", text="Lock All", icon="LOCKED")
+    op.lock_all = True
+    op = row.operator("object_tags.set_protection_preset", text="Unlock All", icon="UNLOCKED")
+    op.lock_all = False
 
-    @classmethod
-    def poll(cls, context):
-        obj = context.active_object
-        return obj is not None and has_tag(obj, cls.tag_type)
+    box = layout.box()
+    col = box.column(align=True)
+    for label, prop in (("Position:", "lock_location"), ("Rotation:", "lock_rotation"), ("Scale:", "lock_scale")):
+        row = col.row(align=True)
+        row.label(text=label)
+        row.prop(tags, prop, text="", toggle=True)
 
-    def draw_header(self, context):
-        obj = context.active_object
-        icon = TAG_DEFS[self.tag_type]["icon"] if tag_in_sync(obj, self.tag_type) else "ERROR"
-        self.layout.label(text="", icon=icon)
-
-    def draw(self, context):
-        layout = self.layout
-        obj = context.active_object
-        layout.enabled = is_editable(obj)
-        draw_drift_box(layout, obj, self.tag_type)
-        self.draw_tag(context, layout, obj, obj.object_tags)
-        draw_tag_footer(layout, self.tag_type)
-
-    def draw_tag(self, context, layout, obj, tags):
-        pass
+    layout.prop(tags, "lock_selection", icon="RESTRICT_SELECT_ON")
 
 
-class TAGS_PT_MainPanel(Panel):
-    bl_label = "Object Tags"
-    bl_idname = "TAGS_PT_MainPanel"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Tags"
+def _draw_compositing(context, layout, obj, tags):
+    box = layout.box()
+    box.label(text="Ray Visibility", icon="LIGHT_SUN")
+    grid = box.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+    for prop in ("seen_by_camera", "cast_shadows", "seen_by_diffuse",
+                 "seen_by_glossy", "seen_by_transmission", "seen_by_volume"):
+        grid.prop(tags, prop)
 
-    def draw(self, context):
-        layout = self.layout
-        obj = context.active_object
-
-        if not obj:
-            box = layout.box()
-            box.label(text="Select an object to assign tags.", icon="INFO")
-            return
-
-        row = layout.row(align=True)
-        row.label(text=obj.name, icon="OBJECT_DATA")
-        row.operator("object_tags.sync_from_object", text="", icon="FILE_REFRESH")
-
-        if not is_editable(obj):
-            layout.label(text="Linked object: tags can't be edited.", icon="LIBRARY_DATA_DIRECT")
-            return
-
-        grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
-        for key, d in TAG_DEFS.items():
-            cell = grid.row(align=True)
-            cell.enabled = not has_tag(obj, key)
-            op = cell.operator("object_tags.add_tag", text=f"+ {d['short']}", icon=d["icon"])
-            op.tag_type = key
-
-        layout.menu("TAGS_MT_presets", text="Studio Presets", icon="PRESET")
+    box = layout.box()
+    box.label(text="Matte & Object Buffer", icon="IMAGE_ALPHA")
+    row = box.row(align=True)
+    row.prop(tags, "is_holdout", toggle=True)
+    row.prop(tags, "is_shadow_catcher", toggle=True)
+    box.prop(tags, "pass_index")
 
 
-class TAGS_PT_ProtectionTag(TagSubPanel, Panel):
-    bl_label = "Protection Tag"
-    bl_idname = "TAGS_PT_ProtectionTag"
-    tag_type = "PROTECTION"
+def _draw_lookat(context, layout, obj, tags):
+    row = layout.row(align=True)
+    row.prop(tags, "lookat_target", text="")
+    if tags.lookat_target is None:
+        row.operator("object_tags.create_lookat_target", text="", icon="EMPTY_AXIS")
+    else:
+        row.operator("object_tags.select_lookat_target", text="", icon="RESTRICT_SELECT_OFF")
 
-    def draw_tag(self, context, layout, obj, tags):
-        row = layout.row(align=True)
-        op = row.operator("object_tags.set_protection_preset", text="Lock All", icon="LOCKED")
-        op.lock_all = True
-        op = row.operator("object_tags.set_protection_preset", text="Unlock All", icon="UNLOCKED")
-        op.lock_all = False
+    layout.row().prop(tags, "lookat_method", expand=True)
 
+    col = layout.column(align=True)
+    col.label(text="Aim Axis:")
+    col.row(align=True).prop(tags, "track_axis", expand=True)
+    if tags.lookat_method == "TRACK_TO":
+        col.label(text="Up Axis:")
+        col.row(align=True).prop(tags, "up_axis", expand=True)
+        if tags.track_axis[-1] == tags.up_axis[-1]:
+            col.label(text="Aim and Up can't be the same axis.", icon="ERROR")
+
+    layout.prop(tags, "lookat_influence", slider=True)
+
+
+def _draw_display(context, layout, obj, tags):
+    layout.row(align=True).prop(tags, "view_display_type", expand=True)
+    if tags.view_display_type == "BOUNDS":
+        layout.prop(tags, "view_bounds_type")
+
+    row = layout.row(align=True)
+    row.prop(tags, "view_show_wire", toggle=True)
+    row.prop(tags, "view_show_in_front", toggle=True)
+
+    layout.prop(tags, "view_color")
+    space = context.space_data
+    if space and space.type == "VIEW_3D" and space.shading.wireframe_color_type != "OBJECT":
+        layout.operator("object_tags.use_object_wire_color", icon="COLOR")
+
+
+def _draw_lightlink(context, layout, obj, tags):
+    if obj.type != "LIGHT":
+        layout.label(text="Works on lights and emissive objects", icon="INFO")
+    for role, field, icon in (("RECEIVERS", "ll_receivers", "LIGHT"),
+                              ("BLOCKERS", "ll_blockers", "SHADING_SOLID")):
         box = layout.box()
-        col = box.column(align=True)
-        for label, prop in (("Position:", "lock_location"), ("Rotation:", "lock_rotation"), ("Scale:", "lock_scale")):
-            row = col.row(align=True)
-            row.label(text=label)
-            row.prop(tags, prop, text="", toggle=True)
-
-        layout.prop(tags, "lock_selection", icon="RESTRICT_SELECT_ON")
-
-
-class TAGS_PT_CompositingTag(TagSubPanel, Panel):
-    bl_label = "Compositing Tag"
-    bl_idname = "TAGS_PT_CompositingTag"
-    tag_type = "COMPOSITING"
-
-    def draw_tag(self, context, layout, obj, tags):
-        box = layout.box()
-        box.label(text="Ray Visibility", icon="LIGHT_SUN")
-        grid = box.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
-        for prop in ("seen_by_camera", "cast_shadows", "seen_by_diffuse",
-                     "seen_by_glossy", "seen_by_transmission", "seen_by_volume"):
-            grid.prop(tags, prop)
-
-        box = layout.box()
-        box.label(text="Matte & Object Buffer", icon="IMAGE_ALPHA")
+        box.prop(tags, field, icon=icon)
         row = box.row(align=True)
-        row.prop(tags, "is_holdout", toggle=True)
-        row.prop(tags, "is_shadow_catcher", toggle=True)
-        box.prop(tags, "pass_index")
+        op = row.operator("object_tags.light_link_add", text="Include", icon="ADD")
+        op.role, op.state = role, "INCLUDE"
+        op = row.operator("object_tags.light_link_add", text="Exclude", icon="REMOVE")
+        op.role, op.state = role, "EXCLUDE"
+        row.operator("object_tags.light_link_remove", text="", icon="X").role = role
+        row.operator("object_tags.light_link_select", text="", icon="RESTRICT_SELECT_OFF").role = role
 
-
-class TAGS_PT_LookAtTag(TagSubPanel, Panel):
-    bl_label = "Look-At Tag"
-    bl_idname = "TAGS_PT_LookAtTag"
-    tag_type = "LOOKAT"
-
-    def draw_tag(self, context, layout, obj, tags):
-        row = layout.row(align=True)
-        row.prop(tags, "lookat_target", text="")
-        if tags.lookat_target is None:
-            row.operator("object_tags.create_lookat_target", text="", icon="EMPTY_AXIS")
-        else:
-            row.operator("object_tags.select_lookat_target", text="", icon="RESTRICT_SELECT_OFF")
-
-        layout.row().prop(tags, "lookat_method", expand=True)
-
-        col = layout.column(align=True)
-        col.label(text="Aim Axis:")
-        col.row(align=True).prop(tags, "track_axis", expand=True)
-        if tags.lookat_method == "TRACK_TO":
-            col.label(text="Up Axis:")
-            col.row(align=True).prop(tags, "up_axis", expand=True)
-            if tags.track_axis[-1] == tags.up_axis[-1]:
-                col.label(text="Aim and Up can't be the same axis.", icon="ERROR")
-
-        layout.prop(tags, "lookat_influence", slider=True)
-
-
-class TAGS_PT_DisplayTag(TagSubPanel, Panel):
-    bl_label = "Viewport Display Tag"
-    bl_idname = "TAGS_PT_DisplayTag"
-    tag_type = "DISPLAY"
-
-    def draw_tag(self, context, layout, obj, tags):
-        layout.row(align=True).prop(tags, "view_display_type", expand=True)
-        if tags.view_display_type == "BOUNDS":
-            layout.prop(tags, "view_bounds_type")
-
-        row = layout.row(align=True)
-        row.prop(tags, "view_show_wire", toggle=True)
-        row.prop(tags, "view_show_in_front", toggle=True)
-
-        layout.prop(tags, "view_color")
-        space = context.space_data
-        if space and space.type == "VIEW_3D" and space.shading.wireframe_color_type != "OBJECT":
-            layout.operator("object_tags.use_object_wire_color", icon="COLOR")
-
-
-class TAGS_PT_LightLinkTag(TagSubPanel, Panel):
-    bl_label = "Light Linking Tag"
-    bl_idname = "TAGS_PT_LightLinkTag"
-    tag_type = "LIGHTLINK"
-
-    def draw_tag(self, context, layout, obj, tags):
-        if obj.type != "LIGHT":
-            layout.label(text="Works on lights and emissive objects", icon="INFO")
-        for role, field, icon in (("RECEIVERS", "ll_receivers", "LIGHT"),
-                                  ("BLOCKERS", "ll_blockers", "SHADING_SOLID")):
-            box = layout.box()
-            box.prop(tags, field, icon=icon)
+        coll = getattr(tags, field)
+        if coll is None:
+            box.label(text="Affects everything", icon="WORLD")
+            continue
+        members = ll_members(coll)
+        if not members:
+            box.label(text="Empty: select objects, then Include", icon="INFO")
+        for member, holder in members[:12]:
             row = box.row(align=True)
-            op = row.operator("object_tags.light_link_add", text="Include", icon="ADD")
-            op.role, op.state = role, "INCLUDE"
-            op = row.operator("object_tags.light_link_add", text="Exclude", icon="REMOVE")
-            op.role, op.state = role, "EXCLUDE"
-            row.operator("object_tags.light_link_remove", text="", icon="X").role = role
-            row.operator("object_tags.light_link_select", text="", icon="RESTRICT_SELECT_OFF").role = role
-
-            coll = getattr(tags, field)
-            if coll is None:
-                box.label(text="Affects everything", icon="WORLD")
-                continue
-            members = ll_members(coll)
-            if not members:
-                box.label(text="Empty: select objects, then Include", icon="INFO")
-            for member, holder in members[:12]:
-                row = box.row(align=True)
-                row.label(text=member.name, icon="OBJECT_DATA")
-                row.prop(holder.light_linking, "link_state", text="")
-                op = row.operator("object_tags.light_link_remove", text="", icon="X", emboss=False)
-                op.role, op.object_name = role, member.name
-            if len(members) > 12:
-                box.label(text=f"… and {len(members) - 12} more")
-        layout.label(text="Rendered by Cycles", icon="INFO")
+            row.label(text=member.name, icon="OBJECT_DATA")
+            row.prop(holder.light_linking, "link_state", text="")
+            op = row.operator("object_tags.light_link_remove", text="", icon="X", emboss=False)
+            op.role, op.object_name = role, member.name
+        if len(members) > 12:
+            box.label(text=f"… and {len(members) - 12} more")
+    layout.label(text="Rendered by Cycles", icon="INFO")
 
 
-class TAGS_PT_PerfTag(TagSubPanel, Panel):
-    bl_label = "Performance Tag"
-    bl_idname = "TAGS_PT_PerfTag"
-    tag_type = "PERF"
+def _draw_perf(context, layout, obj, tags):
+    layout.prop(tags, "perf_hide_heavy")
+    row = layout.row(align=True)
+    row.prop(tags, "perf_limit_subdiv", text="")
+    sub = row.row(align=True)
+    sub.enabled = tags.perf_limit_subdiv
+    sub.prop(tags, "perf_subdiv_cap")
 
-    def draw_tag(self, context, layout, obj, tags):
-        layout.prop(tags, "perf_hide_heavy")
-        row = layout.row(align=True)
-        row.prop(tags, "perf_limit_subdiv", text="")
-        sub = row.row(align=True)
-        sub.enabled = tags.perf_limit_subdiv
-        sub.prop(tags, "perf_subdiv_cap")
-
-        heavy = [m for m in obj.modifiers if m.type in HEAVY_MODIFIER_TYPES | SUBDIV_MODIFIER_TYPES]
-        if not heavy:
-            layout.label(text="No heavy modifiers on this object", icon="INFO")
-            return
-        col = layout.column(align=True)
-        for mod in heavy:
-            row = col.row(align=True)
-            row.label(text=mod.name, icon="MODIFIER")
-            if mod.type in SUBDIV_MODIFIER_TYPES:
-                row.label(text=f"Level {mod.levels}")
-            row.label(text="", icon="RESTRICT_VIEW_OFF" if mod.show_viewport else "RESTRICT_VIEW_ON")
-        layout.label(text="Renders use full settings", icon="RENDER_STILL")
+    heavy = [m for m in obj.modifiers if m.type in HEAVY_MODIFIER_TYPES | SUBDIV_MODIFIER_TYPES]
+    if not heavy:
+        layout.label(text="No heavy modifiers on this object", icon="INFO")
+        return
+    col = layout.column(align=True)
+    for mod in heavy:
+        row = col.row(align=True)
+        row.label(text=mod.name, icon="MODIFIER")
+        if mod.type in SUBDIV_MODIFIER_TYPES:
+            row.label(text=f"Level {mod.levels}")
+        row.label(text="", icon="RESTRICT_VIEW_OFF" if mod.show_viewport else "RESTRICT_VIEW_ON")
+    layout.label(text="Renders use full settings", icon="RENDER_STILL")
 
 
-class TAGS_PT_MotionTag(TagSubPanel, Panel):
-    bl_label = "Motion Blur Tag"
-    bl_idname = "TAGS_PT_MotionTag"
-    tag_type = "MOTION"
-
-    def draw_tag(self, context, layout, obj, tags):
-        if not hasattr(obj, "cycles"):
-            layout.label(text="Needs the Cycles render engine add-on", icon="ERROR")
-            return
-        layout.prop(tags, "mb_enabled", toggle=True, icon="ONIONSKIN_ON")
-        col = layout.column(align=True)
-        col.enabled = tags.mb_enabled
-        col.prop(tags, "mb_deform")
-        col.prop(tags, "mb_steps")
-        if not context.scene.render.use_motion_blur:
-            layout.label(text="Motion blur is off in Render settings", icon="INFO")
+def _draw_motion(context, layout, obj, tags):
+    if not hasattr(obj, "cycles"):
+        layout.label(text="Needs the Cycles render engine add-on", icon="ERROR")
+        return
+    layout.prop(tags, "mb_enabled", toggle=True, icon="ONIONSKIN_ON")
+    col = layout.column(align=True)
+    col.enabled = tags.mb_enabled
+    col.prop(tags, "mb_deform")
+    col.prop(tags, "mb_steps")
+    if not context.scene.render.use_motion_blur:
+        layout.label(text="Motion blur is off in Render settings", icon="INFO")
 
 
-class TAGS_PT_VisibilityTag(TagSubPanel, Panel):
-    bl_label = "Visibility Tag"
-    bl_idname = "TAGS_PT_VisibilityTag"
-    tag_type = "RENDERVIS"
-
-    def draw_tag(self, context, layout, obj, tags):
-        row = layout.row(align=True)
-        for mode, label in (("BOTH", "Everywhere"), ("GUIDE", "Viewport Only"), ("RENDER", "Render Only")):
-            row.operator("object_tags.visibility_mode", text=label).mode = mode
-        row = layout.row(align=True)
-        row.prop(tags, "hide_in_viewport", toggle=True, icon="RESTRICT_VIEW_ON")
-        row.prop(tags, "hide_in_render", toggle=True, icon="RESTRICT_RENDER_ON")
+def _draw_rendervis(context, layout, obj, tags):
+    row = layout.row(align=True)
+    for mode, label in (("BOTH", "Everywhere"), ("GUIDE", "Viewport Only"), ("RENDER", "Render Only")):
+        row.operator("object_tags.visibility_mode", text=label).mode = mode
+    row = layout.row(align=True)
+    row.prop(tags, "hide_in_viewport", toggle=True, icon="RESTRICT_VIEW_ON")
+    row.prop(tags, "hide_in_render", toggle=True, icon="RESTRICT_RENDER_ON")
 
 
-class TAGS_PT_NoteTag(TagSubPanel, Panel):
-    bl_label = "Note Tag"
-    bl_idname = "TAGS_PT_NoteTag"
-    tag_type = "NOTE"
-
-    def draw_tag(self, context, layout, obj, tags):
-        layout.prop(tags, "note_text", text="")
-        row = layout.row(align=True)
-        row.prop(tags, "note_status", text="", icon=NOTE_STATUS_ICONS[tags.note_status])
-        row.prop(tags, "note_color", text="")
+def _draw_note(context, layout, obj, tags):
+    layout.prop(tags, "note_text", text="")
+    row = layout.row(align=True)
+    row.prop(tags, "note_status", text="", icon=NOTE_STATUS_ICONS[tags.note_status])
+    row.prop(tags, "note_color", text="")
 
 
 def matches_filter(obj, filter_tag):
@@ -2136,50 +2028,86 @@ def matches_filter(obj, filter_tag):
     return filter_tag in tagged
 
 
-class TAGS_PT_SceneOverview(Panel):
-    bl_label = "Scene Tagged Objects"
-    bl_idname = "TAGS_PT_SceneOverview"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Tags"
-    bl_options = {"DEFAULT_CLOSED"}
+DRAW_TAG = {
+    "PROTECTION": _draw_protection,
+    "COMPOSITING": _draw_compositing,
+    "LOOKAT": _draw_lookat,
+    "DISPLAY": _draw_display,
+    "LIGHTLINK": _draw_lightlink,
+    "PERF": _draw_perf,
+    "MOTION": _draw_motion,
+    "RENDERVIS": _draw_rendervis,
+    "NOTE": _draw_note,
+}
 
-    def draw(self, context):
-        layout = self.layout
-        ui = context.scene.object_tags_ui
 
+def draw(layout, context, fold):
+    """The tags of the active object, then a list of everything that is tagged."""
+    obj = context.active_object
+    if not obj:
+        layout.label(text="Select an object to tag", icon="INFO")
+    elif not is_editable(obj):
+        layout.label(text="Linked object: tags can't be edited.", icon="LIBRARY_DATA_DIRECT")
+    else:
+        grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        for key, d in TAG_DEFS.items():
+            on = has_tag(obj, key)
+            op = grid.operator("object_tags.remove_tag" if on else "object_tags.add_tag", text=d["short"], icon=d["icon"], depress=on)
+            op.tag_type = key
         row = layout.row(align=True)
-        row.prop(ui, "filter_tag", text="")
-        row.prop(ui, "filter_text", text="", icon="VIEWZOOM")
+        row.menu("TAGS_MT_presets", text="Presets", icon="PRESET")
+        row.operator("object_tags.sync_from_object", text="", icon="FILE_REFRESH")
+    if obj:
+        for key, draw_one in DRAW_TAG.items():
+            if not has_tag(obj, key):
+                continue
+            icon = TAG_DEFS[key]["icon"] if tag_in_sync(obj, key) else "ERROR"
+            body = fold(layout, "tag_" + key.lower(), TAG_DEFS[key]["label"], icon, closed=False)
+            if body:
+                body.enabled = is_editable(obj)
+                draw_drift_box(body, obj, key)
+                draw_one(context, body, obj, obj.object_tags)
+                draw_tag_footer(body, key)
+    body = fold(layout, "tagged", "All Tagged Objects", "VIEWZOOM")
+    if body:
+        _draw_overview(body, context)
 
-        row = layout.row(align=True)
-        op = row.operator("object_tags.select_by_tag", text="Select Listed", icon="RESTRICT_SELECT_OFF")
-        op.tag_type = ui.filter_tag
-        row.prop(ui, "show_badges", text="", icon="HIDE_OFF" if ui.show_badges else "HIDE_ON")
-        layout.operator("object_tags.unlock_all_selection", icon="UNLOCKED")
 
-        search = ui.filter_text.lower()
-        tagged = [
-            o for o in context.scene.objects
-            if matches_filter(o, ui.filter_tag) and search in o.name.lower()
-        ]
-        if not tagged:
-            layout.label(text="No matching tagged objects.", icon="INFO")
-            return
+def _draw_overview(layout, context):
+    ui = context.scene.object_tags_ui
 
-        box = layout.box()
-        for obj in tagged:
-            row = box.row(align=True)
-            op = row.operator("object_tags.select_tagged_object", text=obj.name, icon="OBJECT_DATA", emboss=False)
-            op.object_name = obj.name
-            if not object_in_sync(obj):
-                row.label(text="", icon="ERROR")
-            for key in object_tag_types(obj):
-                if key == "NOTE":
-                    row.label(text="", icon=NOTE_STATUS_ICONS[obj.object_tags.note_status]
-                              if obj.object_tags.note_status != "NONE" else "TEXT")
-                else:
-                    row.label(text="", icon=TAG_DEFS[key]["icon"])
+    row = layout.row(align=True)
+    row.prop(ui, "filter_tag", text="")
+    row.prop(ui, "filter_text", text="", icon="VIEWZOOM")
+
+    row = layout.row(align=True)
+    op = row.operator("object_tags.select_by_tag", text="Select Listed", icon="RESTRICT_SELECT_OFF")
+    op.tag_type = ui.filter_tag
+    row.prop(ui, "show_badges", text="", icon="HIDE_OFF" if ui.show_badges else "HIDE_ON")
+    layout.operator("object_tags.unlock_all_selection", icon="UNLOCKED")
+
+    search = ui.filter_text.lower()
+    tagged = [
+        o for o in context.scene.objects
+        if matches_filter(o, ui.filter_tag) and search in o.name.lower()
+    ]
+    if not tagged:
+        layout.label(text="No matching tagged objects.", icon="INFO")
+        return
+
+    box = layout.box()
+    for obj in tagged:
+        row = box.row(align=True)
+        op = row.operator("object_tags.select_tagged_object", text=obj.name, icon="OBJECT_DATA", emboss=False)
+        op.object_name = obj.name
+        if not object_in_sync(obj):
+            row.label(text="", icon="ERROR")
+        for key in object_tag_types(obj):
+            if key == "NOTE":
+                row.label(text="", icon=NOTE_STATUS_ICONS[obj.object_tags.note_status]
+                          if obj.object_tags.note_status != "NONE" else "TEXT")
+            else:
+                row.label(text="", icon=TAG_DEFS[key]["icon"])
 
 
 # ---------------------------------------------------------------------------
@@ -2294,17 +2222,6 @@ CLASSES = (
     TAGS_MT_presets,
     TAGS_MT_context,
     TAGS_MT_pie,
-    TAGS_PT_MainPanel,
-    TAGS_PT_ProtectionTag,
-    TAGS_PT_CompositingTag,
-    TAGS_PT_LookAtTag,
-    TAGS_PT_DisplayTag,
-    TAGS_PT_LightLinkTag,
-    TAGS_PT_PerfTag,
-    TAGS_PT_MotionTag,
-    TAGS_PT_VisibilityTag,
-    TAGS_PT_NoteTag,
-    TAGS_PT_SceneOverview,
 )
 
 _keymaps = []

@@ -21,7 +21,7 @@ from bpy.props import (
     PointerProperty,
     StringProperty,
 )
-from bpy.types import Operator, Panel, PropertyGroup, UIList
+from bpy.types import Operator, PropertyGroup, UIList
 
 
 # ---------------------------------------------------------------------------
@@ -2332,385 +2332,216 @@ def _draw_override_row(layout, settings, take, flag, props, label, prop_text=Non
             sub.prop(take, prop, text=prop_text)
 
 
-class TAKE_PT_MainPanel(Panel):
-    bl_label = "Take Manager"
-    bl_idname = "TAKE_PT_MainPanel"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Takes"
+def _draw_scene(layout, context):
+    settings = context.scene.take_system
+    take = settings.takes[settings.active_index]
 
-    def draw(self, context):
-        layout = self.layout
-        scene = context.scene
-        settings = scene.take_system
+    layout.prop(take, "parent", icon="CON_CHILDOF")
+    if take.parent_uid:
+        layout.label(text="Unticked settings come from the parent", icon="INFO")
+    layout.separator()
 
-        row = layout.row()
-        row.template_list(
-            "TAKE_UL_TakeList",
-            "",
-            settings,
-            "takes",
-            settings,
-            "active_index",
-            rows=6,
-        )
+    _draw_override_row(layout, settings, take, "override_camera", ("camera",), "Camera")
+    _draw_override_row(layout, settings, take, "override_world", ("world",), "World")
 
-        col = row.column(align=True)
-        col.operator("take_system.add_take", icon="ADD", text="")
-        col.operator("take_system.remove_take", icon="REMOVE", text="")
-        col.separator()
-        col.operator("take_system.add_child_take", icon="CON_CHILDOF", text="")
-        col.operator("take_system.duplicate_take", icon="DUPLICATE", text="")
-        col.separator()
-        col.operator("take_system.move_take", icon="TRIA_UP", text="").direction = "UP"
-        col.operator("take_system.move_take", icon="TRIA_DOWN", text="").direction = "DOWN"
+    _draw_override_box(
+        layout, settings, take, "override_render",
+        (("render_engine", "Engine"), ("samples", "Samples")), "Render Settings",
+    )
+    _draw_override_box(
+        layout, settings, take, "override_resolution",
+        (("resolution_x", "X"), ("resolution_y", "Y"), ("resolution_percentage", "%")),
+        "Resolution",
+    )
 
-        row = layout.row(align=True)
-        row.prop(settings, "auto_apply", text="Auto-Apply")
-        row.prop(settings, "reset_between_takes", text="Reset Between")
+    _draw_override_row(
+        layout, settings, take, "override_frames", ("frame_start", "frame_end"), "Frames"
+    )
+    layout.label(text="Output Path")
+    _draw_override_row(layout, settings, take, "override_filepath", ("filepath",), "Output", prop_text="")
 
-        row = layout.row(align=True)
-        row.operator("take_system.apply_take", text="Apply", icon="PLAY")
-        row.operator("take_system.update_from_scene", text="Capture", icon="FILE_REFRESH")
-        row.operator("take_system.restore_scene", text="", icon="LOOP_BACK")
 
-        row = layout.row()
-        row.alert = settings.auto_record
-        row.prop(settings, "auto_record", text="Auto-Record", icon="REC", toggle=True)
-        if settings.auto_record and 0 <= settings.active_index < len(settings.takes):
-            layout.label(
-                text=f"Recording edits into {settings.takes[settings.active_index].name}",
-                icon="INFO",
-            )
+_MAX_ROWS = 200
 
+
+def _draw_summary(layout, context):
+    settings = context.scene.take_system
+    take = settings.takes[settings.active_index]
+    changes = effective_changes(settings, take)
+    path = effective_filepath(settings, take)
+
+    if not changes and not path:
+        layout.label(text="This Take changes nothing yet", icon="INFO")
+        return
+
+    col = layout.column(align=True)
+    for count, (key, (label, value, source)) in enumerate(changes.items()):
+        if count >= _MAX_ROWS:
+            col.label(text=f"...and {len(changes) - _MAX_ROWS} more")
+            break
+        row = col.row(align=True)
+        split = row.split(factor=0.55, align=True)
+        split.label(text=label)
+        sub = split.row(align=True)
+        sub.label(text=format_change_value(key, value))
+        # Inherited values show a link icon; hover the Take list for the source.
+        if source != take.name:
+            sub.label(text="", icon="LINKED")
+    if path:
+        row = col.row(align=True)
+        split = row.split(factor=0.5, align=True)
+        split.label(text="Output Path")
+        split.label(text=path)
+
+    layout.separator()
+    if settings.reset_between_takes:
+        layout.label(text="Rest: scene's own values", icon="LOOP_BACK")
+    else:
+        layout.label(text="Rest: as the last Take left it", icon="ERROR")
+
+
+def _draw_objects(layout, context):
+    take = _active_take(context)
+
+    row = layout.row()
+    row.template_list(
+        "TAKE_UL_ObjectOverrideList",
+        "",
+        take,
+        "object_overrides",
+        take,
+        "active_object_override_index",
+        rows=3,
+    )
+    col = row.column(align=True)
+    col.operator("take_system.add_selected_objects", icon="ADD", text="")
+    col.operator("take_system.remove_object_override", icon="REMOVE", text="")
+
+    idx = take.active_object_override_index
+    if 0 <= idx < len(take.object_overrides):
+        ov = take.object_overrides[idx]
         box = layout.box()
+        box.prop(ov, "obj", text="Target")
+
         row = box.row(align=True)
-        row.label(text="Batch", icon="RENDER_STILL")
-        op_all = row.operator("take_system.toggle_mark_all", text="All")
-        op_all.mark = True
-        op_none = row.operator("take_system.toggle_mark_all", text="None")
-        op_none.mark = False
+        row.prop(ov, "override_visibility", text="Visibility")
+        sub = row.row(align=True)
+        sub.enabled = ov.override_visibility
+        sub.prop(ov, "hide_viewport", text="Viewport", toggle=True)
+        sub.prop(ov, "hide_render", text="Render", toggle=True)
 
         row = box.row(align=True)
-        row.prop(settings, "render_animation", text="Animation")
-        row.prop(settings, "render_in_background", text="Background")
-
-        marked_count = sum(1 for t in settings.takes if t.marked_for_render)
-        if settings.is_batch_rendering:
-            btn_label = "Batch Rendering..."
-        else:
-            btn_label = f"Render Checked Takes ({marked_count})"
-        col = box.column()
-        col.scale_y = 1.3
-        col.operator("take_system.batch_render", text=btn_label, icon="RENDER_ANIMATION")
-
-        if background_running():
-            status = box.column(align=True)
-            text = f"Background: Take {_bg['current']}/{_bg['total']}"
-            if _bg["take"]:
-                text += f" - {_bg['take']}"
-            if _bg["frame"]:
-                text += f" (frame {_bg['frame']})"
-            status.label(text=text, icon="TIME")
-            status.operator("take_system.cancel_background_render", icon="CANCEL")
-        elif _bg["message"]:
-            box.label(
-                text=_bg["message"],
-                icon="ERROR" if _bg["errors"] else "CHECKMARK",
-            )
+        row.prop(ov, "override_material", text="Material")
+        if ov.override_material:
+            col = box.column(align=True)
+            col.prop(ov, "material_slot_index", text="Slot Index")
+            col.prop(ov, "material", text="Material")
 
 
-class TAKE_PT_SceneOverrides(Panel):
-    bl_label = "Scene & Output Overrides"
-    bl_idname = "TAKE_PT_SceneOverrides"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Takes"
-    bl_parent_id = "TAKE_PT_MainPanel"
+def _draw_lights(layout, context):
+    take = _active_take(context)
 
-    @classmethod
-    def poll(cls, context):
-        return _has_active_take(context)
+    row = layout.row()
+    row.template_list(
+        "TAKE_UL_LightOverrideList",
+        "",
+        take,
+        "light_overrides",
+        take,
+        "active_light_override_index",
+        rows=3,
+    )
+    col = row.column(align=True)
+    col.operator("take_system.add_selected_lights", icon="ADD", text="")
+    col.operator("take_system.remove_light_override", icon="REMOVE", text="")
 
-    def draw(self, context):
-        layout = self.layout
-        settings = context.scene.take_system
-        take = settings.takes[settings.active_index]
+    idx = take.active_light_override_index
+    if not (0 <= idx < len(take.light_overrides)):
+        return
+    ov = take.light_overrides[idx]
+    box = layout.box()
+    box.prop(ov, "obj", text="Light")
+    if not ov.obj or ov.obj.type != "LIGHT":
+        return
+    light = ov.obj.data
 
-        layout.prop(take, "parent", icon="CON_CHILDOF")
-        if take.parent_uid:
-            layout.label(text="Unticked settings come from the parent", icon="INFO")
-        layout.separator()
-
-        _draw_override_row(layout, settings, take, "override_camera", ("camera",), "Camera")
-        _draw_override_row(layout, settings, take, "override_world", ("world",), "World")
-
-        _draw_override_box(
-            layout, settings, take, "override_render",
-            (("render_engine", "Engine"), ("samples", "Samples")), "Render Settings",
-        )
-        _draw_override_box(
-            layout, settings, take, "override_resolution",
-            (("resolution_x", "X"), ("resolution_y", "Y"), ("resolution_percentage", "%")),
-            "Resolution",
-        )
-
-        _draw_override_row(
-            layout, settings, take, "override_frames", ("frame_start", "frame_end"), "Frames"
-        )
-        layout.label(text="Output Path")
-        _draw_override_row(layout, settings, take, "override_filepath", ("filepath",), "Output", prop_text="")
-
-
-class TAKE_PT_TakeSummary(Panel):
-    bl_label = "What This Take Changes"
-    bl_idname = "TAKE_PT_TakeSummary"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Takes"
-    bl_parent_id = "TAKE_PT_MainPanel"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    _MAX_ROWS = 200
-
-    @classmethod
-    def poll(cls, context):
-        return _has_active_take(context)
-
-    def draw(self, context):
-        layout = self.layout
-        settings = context.scene.take_system
-        take = settings.takes[settings.active_index]
-        changes = effective_changes(settings, take)
-        path = effective_filepath(settings, take)
-
-        if not changes and not path:
-            layout.label(text="This Take changes nothing yet", icon="INFO")
-            return
-
-        col = layout.column(align=True)
-        for count, (key, (label, value, source)) in enumerate(changes.items()):
-            if count >= self._MAX_ROWS:
-                col.label(text=f"...and {len(changes) - self._MAX_ROWS} more")
-                break
-            row = col.row(align=True)
-            split = row.split(factor=0.55, align=True)
-            split.label(text=label)
-            sub = split.row(align=True)
-            sub.label(text=format_change_value(key, value))
-            # Inherited values show a link icon; hover the Take list for the source.
-            if source != take.name:
-                sub.label(text="", icon="LINKED")
-        if path:
-            row = col.row(align=True)
-            split = row.split(factor=0.5, align=True)
-            split.label(text="Output Path")
-            split.label(text=path)
-
-        layout.separator()
-        if settings.reset_between_takes:
-            layout.label(text="Rest: scene's own values", icon="LOOP_BACK")
-        else:
-            layout.label(text="Rest: as the last Take left it", icon="ERROR")
+    rows = [
+        ("override_energy", "energy", "Power"),
+        ("override_color", "color", "Color"),
+        ("override_radius", "radius", _light_radius_label(light)),
+    ]
+    if _light_spread_attr(light):
+        rows.append(("override_spread", "spread", "Spread"))
+    for flag, prop, label in rows:
+        row = box.row(align=True)
+        row.prop(ov, flag, text="")
+        sub = row.row(align=True)
+        sub.enabled = getattr(ov, flag)
+        sub.prop(ov, prop, text=label)
 
 
-class TAKE_PT_ObjectOverrides(Panel):
-    bl_label = "Object Overrides"
-    bl_idname = "TAKE_PT_ObjectOverrides"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Takes"
-    bl_parent_id = "TAKE_PT_MainPanel"
+def _draw_shaders(layout, context):
+    take = _active_take(context)
 
-    @classmethod
-    def poll(cls, context):
-        return _has_active_take(context)
+    row = layout.row()
+    row.template_list(
+        "TAKE_UL_ShaderOverrideList",
+        "",
+        take,
+        "shader_overrides",
+        take,
+        "active_shader_override_index",
+        rows=3,
+    )
+    col = row.column(align=True)
+    col.operator_menu_enum("take_system.add_shader_override", "input_id", text="", icon="ADD")
+    col.operator("take_system.remove_shader_override", icon="REMOVE", text="")
 
-    def draw(self, context):
-        layout = self.layout
-        take = _active_take(context)
+    idx = take.active_shader_override_index
+    if not (0 <= idx < len(take.shader_overrides)):
+        layout.label(text="Uses the active object's material", icon="INFO")
+        return
+    ov = take.shader_overrides[idx]
+    box = layout.box()
+    box.prop(ov, "material")
+    if ov.material and ov.material.node_tree:
+        box.prop_search(ov, "node_name", ov.material.node_tree, "nodes", text="Node")
+    box.prop(ov, "input_id")
 
-        row = layout.row()
-        row.template_list(
-            "TAKE_UL_ObjectOverrideList",
-            "",
-            take,
-            "object_overrides",
-            take,
-            "active_object_override_index",
-            rows=3,
-        )
-        col = row.column(align=True)
-        col.operator("take_system.add_selected_objects", icon="ADD", text="")
-        col.operator("take_system.remove_object_override", icon="REMOVE", text="")
+    row = box.row()
+    row.enabled = ov.override
+    if SHADER_INPUT_INFO[ov.input_id][1] == "COLOR":
+        row.prop(ov, "color_value", text="Value")
+    else:
+        row.prop(ov, "float_value", text="Value")
 
-        idx = take.active_object_override_index
-        if 0 <= idx < len(take.object_overrides):
-            ov = take.object_overrides[idx]
-            box = layout.box()
-            box.prop(ov, "obj", text="Target")
-
-            row = box.row(align=True)
-            row.prop(ov, "override_visibility", text="Visibility")
-            sub = row.row(align=True)
-            sub.enabled = ov.override_visibility
-            sub.prop(ov, "hide_viewport", text="Viewport", toggle=True)
-            sub.prop(ov, "hide_render", text="Render", toggle=True)
-
-            row = box.row(align=True)
-            row.prop(ov, "override_material", text="Material")
-            if ov.override_material:
-                col = box.column(align=True)
-                col.prop(ov, "material_slot_index", text="Slot Index")
-                col.prop(ov, "material", text="Material")
+    socket = find_shader_socket(ov.material, ov.node_name, ov.input_id)
+    if ov.material and socket is None:
+        box.label(text="Input not found on a Principled BSDF", icon="ERROR")
+    elif socket is not None and socket.is_linked:
+        box.label(text="Input is connected; the value has no effect", icon="ERROR")
 
 
-class TAKE_PT_LightOverrides(Panel):
-    bl_label = "Light Overrides"
-    bl_idname = "TAKE_PT_LightOverrides"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Takes"
-    bl_parent_id = "TAKE_PT_MainPanel"
-    bl_options = {"DEFAULT_CLOSED"}
+def _draw_collections(layout, context):
+    take = _active_take(context)
 
-    @classmethod
-    def poll(cls, context):
-        return _has_active_take(context)
-
-    def draw(self, context):
-        layout = self.layout
-        take = _active_take(context)
-
-        row = layout.row()
-        row.template_list(
-            "TAKE_UL_LightOverrideList",
-            "",
-            take,
-            "light_overrides",
-            take,
-            "active_light_override_index",
-            rows=3,
-        )
-        col = row.column(align=True)
-        col.operator("take_system.add_selected_lights", icon="ADD", text="")
-        col.operator("take_system.remove_light_override", icon="REMOVE", text="")
-
-        idx = take.active_light_override_index
-        if not (0 <= idx < len(take.light_overrides)):
-            return
-        ov = take.light_overrides[idx]
-        box = layout.box()
-        box.prop(ov, "obj", text="Light")
-        if not ov.obj or ov.obj.type != "LIGHT":
-            return
-        light = ov.obj.data
-
-        rows = [
-            ("override_energy", "energy", "Power"),
-            ("override_color", "color", "Color"),
-            ("override_radius", "radius", _light_radius_label(light)),
-        ]
-        if _light_spread_attr(light):
-            rows.append(("override_spread", "spread", "Spread"))
-        for flag, prop, label in rows:
-            row = box.row(align=True)
-            row.prop(ov, flag, text="")
-            sub = row.row(align=True)
-            sub.enabled = getattr(ov, flag)
-            sub.prop(ov, prop, text=label)
-
-
-class TAKE_PT_ShaderOverrides(Panel):
-    bl_label = "Shader Overrides"
-    bl_idname = "TAKE_PT_ShaderOverrides"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Takes"
-    bl_parent_id = "TAKE_PT_MainPanel"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    @classmethod
-    def poll(cls, context):
-        return _has_active_take(context)
-
-    def draw(self, context):
-        layout = self.layout
-        take = _active_take(context)
-
-        row = layout.row()
-        row.template_list(
-            "TAKE_UL_ShaderOverrideList",
-            "",
-            take,
-            "shader_overrides",
-            take,
-            "active_shader_override_index",
-            rows=3,
-        )
-        col = row.column(align=True)
-        col.operator_menu_enum("take_system.add_shader_override", "input_id", text="", icon="ADD")
-        col.operator("take_system.remove_shader_override", icon="REMOVE", text="")
-
-        idx = take.active_shader_override_index
-        if not (0 <= idx < len(take.shader_overrides)):
-            layout.label(text="Uses the active object's material", icon="INFO")
-            return
-        ov = take.shader_overrides[idx]
-        box = layout.box()
-        box.prop(ov, "material")
-        if ov.material and ov.material.node_tree:
-            box.prop_search(ov, "node_name", ov.material.node_tree, "nodes", text="Node")
-        box.prop(ov, "input_id")
-
-        row = box.row()
-        row.enabled = ov.override
-        if SHADER_INPUT_INFO[ov.input_id][1] == "COLOR":
-            row.prop(ov, "color_value", text="Value")
-        else:
-            row.prop(ov, "float_value", text="Value")
-
-        socket = find_shader_socket(ov.material, ov.node_name, ov.input_id)
-        if ov.material and socket is None:
-            box.label(text="Input not found on a Principled BSDF", icon="ERROR")
-        elif socket is not None and socket.is_linked:
-            box.label(text="Input is connected; the value has no effect", icon="ERROR")
-
-
-class TAKE_PT_CollectionOverrides(Panel):
-    bl_label = "Collection Overrides"
-    bl_idname = "TAKE_PT_CollectionOverrides"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Takes"
-    bl_parent_id = "TAKE_PT_MainPanel"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    @classmethod
-    def poll(cls, context):
-        return _has_active_take(context)
-
-    def draw(self, context):
-        layout = self.layout
-        take = _active_take(context)
-
-        row = layout.row()
-        row.template_list(
-            "TAKE_UL_CollectionOverrideList",
-            "",
-            take,
-            "collection_overrides",
-            take,
-            "active_collection_override_index",
-            rows=3,
-        )
-        col = row.column(align=True)
-        col.operator("take_system.add_active_collection", icon="ADD", text="")
-        col.operator("take_system.remove_collection_override", icon="REMOVE", text="")
+    row = layout.row()
+    row.template_list(
+        "TAKE_UL_CollectionOverrideList",
+        "",
+        take,
+        "collection_overrides",
+        take,
+        "active_collection_override_index",
+        rows=3,
+    )
+    col = row.column(align=True)
+    col.operator("take_system.add_active_collection", icon="ADD", text="")
+    col.operator("take_system.remove_collection_override", icon="REMOVE", text="")
 
 
 # ---------------------------------------------------------------------------
-# Tool Settings (Motion Forge tools and any right-clicked property)
+# Tool Settings (our own tools and any right-clicked property)
 # ---------------------------------------------------------------------------
 
 # Modifier input sockets that hold data-blocks or geometry are left out:
@@ -2839,7 +2670,7 @@ class TAKE_UL_ToolOverrideList(UIList):
 
 class TAKE_OT_CaptureToolSettings(Operator):
     bl_idname = "take_system.capture_tool_settings"
-    bl_label = "Capture Motion Forge Tools"
+    bl_label = "Capture Selected"
     bl_description = (
         "Store the current settings of the selected Cloners and Lofts (and the "
         "Parameter Linker sliders) in the active Take"
@@ -2869,7 +2700,7 @@ class TAKE_OT_CaptureToolSettings(Operator):
                 if add_tool_override(take, scene, f'["{key}"]', f"Slider: {key[4:]}"):
                     count += 1
         if not count:
-            self.report({"WARNING"}, "Select a Cloner or Loft, or add a Parameter Linker slider")
+            self.report({"WARNING"}, "Select a Cloner, or add a slider")
             return {"CANCELLED"}
         self.report({"INFO"}, f"Stored {count} tool setting(s) in '{take.name}'")
         _redraw_ui()
@@ -2960,49 +2791,132 @@ class TAKE_OT_RefreshToolOverrides(Operator):
         return {"FINISHED"}
 
 
-class TAKE_PT_ToolOverrides(Panel):
-    bl_label = "Tool Settings"
-    bl_idname = "TAKE_PT_ToolOverrides"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Takes"
-    bl_parent_id = "TAKE_PT_MainPanel"
-    bl_options = {"DEFAULT_CLOSED"}
+def _draw_tools(layout, context):
+    take = _active_take(context)
+    layout.operator("take_system.capture_tool_settings", icon="IMPORT")
+    row = layout.row()
+    row.template_list("TAKE_UL_ToolOverrideList", "", take, "tool_overrides",
+                      take, "active_tool_override_index", rows=4)
+    col = row.column(align=True)
+    col.operator("take_system.remove_tool_override", icon="REMOVE", text="")
+    col.separator()
+    col.operator("take_system.refresh_tool_overrides", icon="FILE_REFRESH", text="")
+    if not take.tool_overrides:
+        col = layout.column(align=True)
+        col.label(text="Select a Cloner, then capture.", icon="INFO")
+        col.label(text="Or right-click any setting:")
+        col.label(text="Add to Active Take")
+        return
+    idx = take.active_tool_override_index
+    if 0 <= idx < len(take.tool_overrides):
+        item = take.tool_overrides[idx]
+        box = layout.box()
+        box.prop(item, "label")
+        col = box.column(align=True)
+        col.enabled = False
+        col.prop(item, "id_name")
+        col.prop(item, "data_path")
+        try:
+            read_rna([item.id_coll, item.id_name], item.data_path)
+        except KeyError:
+            box.label(text="Property not found (renamed or deleted?)", icon="ERROR")
 
-    @classmethod
-    def poll(cls, context):
-        return _has_active_take(context)
 
-    def draw(self, context):
-        layout = self.layout
-        take = _active_take(context)
-        layout.operator("take_system.capture_tool_settings", icon="IMPORT")
-        row = layout.row()
-        row.template_list("TAKE_UL_ToolOverrideList", "", take, "tool_overrides",
-                          take, "active_tool_override_index", rows=4)
-        col = row.column(align=True)
-        col.operator("take_system.remove_tool_override", icon="REMOVE", text="")
-        col.separator()
-        col.operator("take_system.refresh_tool_overrides", icon="FILE_REFRESH", text="")
-        if not take.tool_overrides:
-            col = layout.column(align=True)
-            col.label(text="Select Cloners or Lofts, then capture.", icon="INFO")
-            col.label(text="Or right-click any setting:")
-            col.label(text="Add to Active Take")
-            return
-        idx = take.active_tool_override_index
-        if 0 <= idx < len(take.tool_overrides):
-            item = take.tool_overrides[idx]
-            box = layout.box()
-            box.prop(item, "label")
-            col = box.column(align=True)
-            col.enabled = False
-            col.prop(item, "id_name")
-            col.prop(item, "data_path")
-            try:
-                read_rna([item.id_coll, item.id_name], item.data_path)
-            except KeyError:
-                box.label(text="Property not found (renamed or deleted?)", icon="ERROR")
+TAKE_FOLDS = (
+    ("scene", "Camera, World & Output", "SCENE_DATA", _draw_scene),
+    ("objects", "Objects", "OBJECT_DATA", _draw_objects),
+    ("lights", "Lights", "LIGHT", _draw_lights),
+    ("shaders", "Materials", "MATERIAL", _draw_shaders),
+    ("collections", "Collections", "OUTLINER_COLLECTION", _draw_collections),
+    ("tools", "Cloners & Other Settings", "MOD_ARRAY", _draw_tools),
+    ("summary", "What This Take Changes", "VIEWZOOM", _draw_summary),
+)
+
+
+def draw(layout, context, fold):
+    scene = context.scene
+    settings = scene.take_system
+
+    row = layout.row()
+    row.template_list(
+        "TAKE_UL_TakeList",
+        "",
+        settings,
+        "takes",
+        settings,
+        "active_index",
+        rows=4,
+    )
+
+    col = row.column(align=True)
+    col.operator("take_system.add_take", icon="ADD", text="")
+    col.operator("take_system.remove_take", icon="REMOVE", text="")
+    col.separator()
+    col.operator("take_system.add_child_take", icon="CON_CHILDOF", text="")
+    col.operator("take_system.duplicate_take", icon="DUPLICATE", text="")
+    col.separator()
+    col.operator("take_system.move_take", icon="TRIA_UP", text="").direction = "UP"
+    col.operator("take_system.move_take", icon="TRIA_DOWN", text="").direction = "DOWN"
+
+    row = layout.row(align=True)
+    row.prop(settings, "auto_apply", text="Auto-Apply")
+    row.prop(settings, "reset_between_takes", text="Reset Between")
+
+    row = layout.row(align=True)
+    row.operator("take_system.apply_take", text="Apply", icon="PLAY")
+    row.operator("take_system.update_from_scene", text="Capture", icon="FILE_REFRESH")
+    row.operator("take_system.restore_scene", text="", icon="LOOP_BACK")
+
+    row = layout.row()
+    row.alert = settings.auto_record
+    row.prop(settings, "auto_record", text="Auto-Record", icon="REC", toggle=True)
+    if settings.auto_record and 0 <= settings.active_index < len(settings.takes):
+        layout.label(
+            text=f"Recording edits into {settings.takes[settings.active_index].name}",
+            icon="INFO",
+        )
+
+    if _has_active_take(context):
+        for key, title, icon, draw_part in TAKE_FOLDS:
+            body = fold(layout, "take_" + key, title, icon)
+            if body:
+                draw_part(body, context)
+
+    box = layout.box()
+    row = box.row(align=True)
+    row.label(text="Batch", icon="RENDER_STILL")
+    op_all = row.operator("take_system.toggle_mark_all", text="All")
+    op_all.mark = True
+    op_none = row.operator("take_system.toggle_mark_all", text="None")
+    op_none.mark = False
+
+    row = box.row(align=True)
+    row.prop(settings, "render_animation", text="Animation")
+    row.prop(settings, "render_in_background", text="Background")
+
+    marked_count = sum(1 for t in settings.takes if t.marked_for_render)
+    if settings.is_batch_rendering:
+        btn_label = "Batch Rendering..."
+    else:
+        btn_label = f"Render Checked Takes ({marked_count})"
+    col = box.column()
+    col.scale_y = 1.3
+    col.operator("take_system.batch_render", text=btn_label, icon="RENDER_ANIMATION")
+
+    if background_running():
+        status = box.column(align=True)
+        text = f"Background: Take {_bg['current']}/{_bg['total']}"
+        if _bg["take"]:
+            text += f" - {_bg['take']}"
+        if _bg["frame"]:
+            text += f" (frame {_bg['frame']})"
+        status.label(text=text, icon="TIME")
+        status.operator("take_system.cancel_background_render", icon="CANCEL")
+    elif _bg["message"]:
+        box.label(
+            text=_bg["message"],
+            icon="ERROR" if _bg["errors"] else "CHECKMARK",
+        )
 
 
 def draw_add_to_take_menu(self, context):
@@ -3049,18 +2963,10 @@ CLASSES = (
     TAKE_OT_ToggleMarkAll,
     TAKE_OT_CancelBackgroundRender,
     TAKE_OT_BatchRender,
-    TAKE_PT_MainPanel,
-    TAKE_PT_SceneOverrides,
-    TAKE_PT_TakeSummary,
-    TAKE_PT_ObjectOverrides,
-    TAKE_PT_LightOverrides,
-    TAKE_PT_ShaderOverrides,
-    TAKE_PT_CollectionOverrides,
     TAKE_OT_CaptureToolSettings,
     TAKE_OT_AddPropertyToTake,
     TAKE_OT_RemoveToolOverride,
     TAKE_OT_RefreshToolOverrides,
-    TAKE_PT_ToolOverrides,
 )
 
 _HANDLERS = (

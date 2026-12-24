@@ -21,7 +21,7 @@ VARIABLES = (
     ("count", "number of clones"),
     ("t", "time in seconds"),
     ("f", "frame"),
-    ("w", "falloff weight"),
+    ("w", "strength of the fields"),
     ("x", "clone X"), ("y", "clone Y"), ("z", "clone Z"),
     ("r", "random 0 to 1 per clone"),
 )
@@ -207,6 +207,24 @@ def ensure(obj):
     mod = obj.modifiers.new(MODIFIER_NAME, "NODES")
     mod.node_group = nt
     main = get_cloner_modifier(obj)
+    # A deformer stack realizes the instances downstream of the formula.
+    try:
+        for i, other in enumerate(obj.modifiers):
+            if other.type != "NODES" or not other.node_group or other.node_group.get("mf_deformer") != "REALIZE":
+                continue
+            if hasattr(obj.modifiers, "move"):
+                obj.modifiers.move(len(obj.modifiers) - 1, i)
+            else:
+                with bpy.context.temp_override(object=obj, active_object=obj):
+                    result = bpy.ops.object.modifier_move_to_index(modifier=mod.name, index=i)
+                    if "FINISHED" not in result:
+                        raise RuntimeError("Could not move Formula before the deformers")
+            break
+    except Exception:
+        obj.modifiers.remove(mod)
+        if not nt.users:
+            bpy.data.node_groups.remove(nt)
+        raise
     # Realize has to happen after the formula, or the formula sees no clones.
     if main is not None and get_input(main, "Realize Instances"):
         set_input(main, "Realize Instances", False)

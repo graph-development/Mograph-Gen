@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Falloff layers and the effector stack (panel order, mute, collapse)."""
+"""Field layers and the list of effectors."""
 
 import bpy
 from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
-from bpy.types import Operator, PropertyGroup
+from bpy.types import Menu, Operator, PropertyGroup
 
 LAYER_ITEMS = [
     ("CLAMP", "Clamp", "Keep the weight between Min and Max", "SNAP_INCREMENT", 1),
@@ -20,17 +20,20 @@ SAMPLES = 17
 
 # key, label, the input that switches it on (None = the formula modifier), icon
 EFFECTORS = (
-    ("falloff", "Falloff", "Effector Enable", "SPHERE"),
+    ("falloff", "Plain", "Effector Enable", "EMPTY_ARROWS"),
     ("step", "Step", "Step Enable", "IPO_LINEAR"),
     ("random", "Random", "Random Enable", "RNDCURVE"),
     ("shader", "Shader", "Shader Enable", "TEXTURE"),
     ("sound", "Sound", "Sound Enable", "SOUND"),
     ("time", "Time", "Time Enable", "TIME"),
+    ("motion", "Auto Motion", "Motion Enable", "FORCE_HARMONIC"),
     ("formula", "Formula", None, "CON_TRANSFORM"),
     ("volume", "Volume", "Volume Enable", "MESH_CUBE"),
     ("path", "Spline", "Path Enable", "CURVE_BEZCURVE"),
     ("target", "Target", "Target Enable", "TRACKER"),
     ("push", "Push Apart", "Push Enable", "FORCE_FORCE"),
+    ("color", "Color", "Color Enable", "COLOR"),
+    ("visibility", "Visibility", "Visibility Enable", "HIDE_OFF"),
     ("lag", "Delay", "Lag Enable", "MOD_TIME"),
 )
 EFFECTOR_KEYS = [e[0] for e in EFFECTORS]
@@ -162,20 +165,20 @@ def _swap_ab(mod, a, b):
 
 class CLONER_OT_AddLayer(Operator):
     bl_idname = "procedural_cloner.add_layer"
-    bl_label = "Add Falloff Layer"
-    bl_description = "Add a layer that reshapes the falloff weight (up to 4, applied top to bottom)"
+    bl_label = "Add Field Layer"
+    bl_description = "Add a layer that changes the strength of the fields (up to 4, from top to bottom)"
     bl_options = {"REGISTER", "UNDO"}
 
     kind: EnumProperty(name="Layer", items=LAYER_ITEMS, default="INVERT")
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
-        return obj is not None and getattr(obj.procedural_cloner, "is_cloner", False) \
+        obj = _active(context)
+        return obj is not None \
             and len(obj.procedural_cloner.field_layers) < MAX_LAYERS
 
     def execute(self, context):
-        obj = context.active_object
+        obj = _active(context)
         get_mod, _g, set_input = _cloner()
         mod = get_mod(obj)
         layers = obj.procedural_cloner.field_layers
@@ -194,15 +197,15 @@ class CLONER_OT_AddLayer(Operator):
 
 class CLONER_OT_LayerAction(Operator):
     bl_idname = "procedural_cloner.layer_action"
-    bl_label = "Falloff Layer"
-    bl_description = "Move or remove this falloff layer"
+    bl_label = "Field Layer"
+    bl_description = "Move or remove this layer"
     bl_options = {"REGISTER", "UNDO", "INTERNAL"}
 
     index: IntProperty()
     action: EnumProperty(items=[("UP", "Up", ""), ("DOWN", "Down", ""), ("REMOVE", "Remove", "")])
 
     def execute(self, context):
-        obj = context.active_object
+        obj = _active(context)
         get_mod, _g, set_input = _cloner()
         mod = get_mod(obj)
         layers = obj.procedural_cloner.field_layers
@@ -270,40 +273,126 @@ def draw_layers(layout, obj, mod):
 # Effector stack
 # ---------------------------------------------------------------------------
 
-def effector_order(cfg):
-    keys = [k for k in cfg.effector_order.split(",") if k in EFFECTOR_KEYS]
-    return keys + [k for k in EFFECTOR_KEYS if k not in keys]
+def _names(text):
+    return [k for k in text.split(",") if k in EFFECTOR_KEYS]
 
 
-def _closed(cfg):
-    return set(k for k in cfg.effector_closed.split(",") if k)
+def _switch(obj, mod, key):
+    """The modifier and the input that turn an effector on. (None, None) while there is no Formula."""
+    from . import formula
+    if _INFO[key][2] is None:
+        fmod = formula.get_modifier(obj)
+        return (fmod, "Formula Enable") if fmod is not None else (None, None)
+    return mod, _INFO[key][2]
+
+
+def _enabled(obj, mod, key):
+    from . import get_input
+    owner, name = _switch(obj, mod, key)
+    return owner is not None and bool(get_input(owner, name))
+
+
+def shown(obj, mod):
+    """Effectors in the list: switched on now, or added before and only switched off for a while."""
+    kept = _names(obj.procedural_cloner.effector_shown)
+    return [k for k in EFFECTOR_KEYS if _enabled(obj, mod, k) or k in kept and _switch(obj, mod, k)[0] is not None]
+
+
+def remember(obj):
+    """An effector that was on once stays in the list when its switch is turned off or animated."""
+    mod = _cloner()[0](obj)
+    if mod is None:
+        return
+    now = ",".join(shown(obj, mod))
+    if now != obj.procedural_cloner.effector_shown:
+        obj.procedural_cloner.effector_shown = now
+
+
+def _active(context):
+    from . import _find_active_cloner
+    return _find_active_cloner(context)
+
+
+def use_fields(obj, mod, keys=None):
+    """Effectors that can be limited by the fields listen to them."""
+    from . import _ident, set_input
+    keys = shown(obj, mod) if keys is None else keys
+    for key in keys:
+        owner, name = _switch(obj, mod, key)
+        name = (name or "").replace(" Enable", " Use Falloff")
+        if owner is not None and _ident(owner.node_group, name):
+            set_input(owner, name, True)
+    if not keys:
+        set_input(mod, "Effector Enable", True)             # no effector yet: the simplest one, so that you see something
+
+
+def _forget_keys(obj, owner, name):
+    from . import _ident, _input_fcurves
+    ident, curves = _ident(owner.node_group, name), _input_fcurves(obj)
+    for fc in list(curves or ()):
+        if f'modifiers["{owner.name}"]' in fc.data_path and (f'["{ident}"]' in fc.data_path or f".{ident}." in fc.data_path):
+            curves.remove(fc)
 
 
 class CLONER_OT_EffectorAction(Operator):
     bl_idname = "procedural_cloner.effector_action"
     bl_label = "Effector"
-    bl_description = "Move this effector in the list, or open and close it"
-    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
+    bl_options = {"REGISTER", "UNDO"}
 
-    key: StringProperty()
-    action: EnumProperty(items=[("UP", "Up", ""), ("DOWN", "Down", ""), ("TOGGLE", "Open/Close", "")])
+    key: EnumProperty(name="Effector", items=[(k, label, "", icon, i) for i, (k, label, _s, icon) in enumerate(EFFECTORS)])
+    action: EnumProperty(items=[("ADD", "Add", "Add this effector to the clones"), ("REMOVE", "Remove", "Take this effector away"),
+                                ("TOGGLE", "Open/Close", "Show or hide its settings")])
+
+    @classmethod
+    def description(cls, _context, properties):
+        return {"ADD": "Add an effector that moves, turns, scales or colors the clones",
+                "REMOVE": "Take this effector away", "TOGGLE": "Show or hide its settings"}[properties.action]
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and _cloner()[0](_active(context)) is not None
 
     def execute(self, context):
-        cfg = context.active_object.procedural_cloner
-        order = effector_order(cfg)
-        if self.key not in order:
-            return {"CANCELLED"}
-        i = order.index(self.key)
+        from . import _find_active_cloner, fields, formula
+        get_mod, _get, set_input = _cloner()
+        obj = _find_active_cloner(context)
+        mod, cfg = get_mod(obj), obj.procedural_cloner
+        closed = set(_names(cfg.effector_closed))
+        kept = shown(obj, mod)
         if self.action == "TOGGLE":
-            closed = _closed(cfg)
             closed.symmetric_difference_update({self.key})
-            cfg.effector_closed = ",".join(sorted(closed))
-            return {"FINISHED"}
-        j = i - 1 if self.action == "UP" else i + 1
-        if 0 <= j < len(order):
-            order[i], order[j] = order[j], order[i]
-            cfg.effector_order = ",".join(order)
+        elif self.action == "ADD":
+            if self.key == "formula":
+                formula.ensure(obj)
+            set_input(*_switch(obj, mod, self.key), True)
+            if fields.shown(obj, mod) and self.key not in kept:
+                use_fields(obj, mod, [self.key])
+            closed.discard(self.key)
+            kept.append(self.key)
+        else:
+            owner, name = _switch(obj, mod, self.key)
+            if owner is not None:
+                _forget_keys(obj, owner, name)
+                set_input(owner, name, False)
+            if self.key == "formula":
+                formula.remove(obj)
+            kept = [k for k in kept if k != self.key]
+        cfg.effector_closed = ",".join(sorted(closed))
+        cfg.effector_shown = ",".join(k for k in EFFECTOR_KEYS if k in kept)
         return {"FINISHED"}
+
+
+class CLONER_MT_AddEffector(Menu):
+    bl_idname = "CLONER_MT_add_effector"
+    bl_label = "Add Effector"
+
+    def draw(self, context):
+        obj = _active(context)
+        there = shown(obj, _cloner()[0](obj))
+        for key, label, _socket, icon in EFFECTORS:
+            if key not in there:
+                op = self.layout.operator("procedural_cloner.effector_action", text=label, icon=icon)
+                op.key, op.action = key, "ADD"
 
 
 class CLONER_OT_ToggleFormula(Operator):
@@ -312,56 +401,44 @@ class CLONER_OT_ToggleFormula(Operator):
     bl_description = "Add or remove the Formula effector (a second modifier on this cloner)"
     bl_options = {"REGISTER", "UNDO"}
 
+    @classmethod
+    def poll(cls, context):
+        get_mod, _, _ = _cloner()
+        return context.mode == "OBJECT" and get_mod(_active(context)) is not None
+
     def execute(self, context):
         from . import formula
-        obj = context.active_object
-        if formula.get_modifier(obj) is None:
-            formula.ensure(obj)
-        else:
-            formula.remove(obj)
+        obj = _active(context)
+        try:
+            if formula.get_modifier(obj) is None:
+                formula.ensure(obj)
+            else:
+                formula.remove(obj)
+        except Exception as exc:
+            self.report({"WARNING"}, f"Could not change the Formula effector: {exc}")
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
-def _enabled(obj, mod, key):
-    from . import formula, get_input
-    socket = _INFO[key][2]
-    if socket is None:
-        fmod = formula.get_modifier(obj)
-        return bool(fmod is not None and get_input(fmod, "Formula Enable"))
-    return bool(get_input(mod, socket))
-
-
 def draw_stack(layout, obj, mod, drawers):
-    from . import formula, draw_input
-    cfg = obj.procedural_cloner
-    closed = _closed(cfg)
-    order = effector_order(cfg)
-    layout.label(text="Effects add up; Target, Push Apart and Delay run last.", icon="INFO")
-    for pos, key in enumerate(order):
-        _k, label, socket, icon = _INFO[key]
+    from . import draw_input
+    closed = _names(obj.procedural_cloner.effector_closed)
+    layout.menu("CLONER_MT_add_effector", icon="ADD")
+    for key in shown(obj, mod):
+        _k, label, _socket, icon = _INFO[key]
         box = layout.box()
         row = box.row(align=True)
         is_open = key not in closed
         op = row.operator("procedural_cloner.effector_action", text="", emboss=False,
                           icon="DISCLOSURE_TRI_DOWN" if is_open else "DISCLOSURE_TRI_RIGHT")
         op.key, op.action = key, "TOGGLE"
-        if socket is not None:
-            draw_input(row, mod, socket, text="")
-        else:
-            fmod = formula.get_modifier(obj)
-            if fmod is not None:
-                draw_input(row, fmod, "Formula Enable", text="")
-            else:
-                row.operator("procedural_cloner.toggle_formula", text="", icon="ADD", emboss=False)
+        draw_input(row, *_switch(obj, mod, key), text="")
         row.label(text=label, icon=icon)
-        sub = row.row(align=True)
-        up = sub.operator("procedural_cloner.effector_action", text="", icon="TRIA_UP", emboss=False)
-        up.key, up.action = key, "UP"
-        down = sub.operator("procedural_cloner.effector_action", text="", icon="TRIA_DOWN", emboss=False)
-        down.key, down.action = key, "DOWN"
+        op = row.operator("procedural_cloner.effector_action", text="", icon="X", emboss=False)
+        op.key, op.action = key, "REMOVE"
         if is_open:
             col = box.column()
-            col.active = _enabled(obj, mod, key) or key == "sound" or key == "formula"
+            col.active = _enabled(obj, mod, key) or key == "sound"
             drawers[key](col, obj, mod)
 
 
@@ -370,5 +447,6 @@ CLASSES = (
     CLONER_OT_AddLayer,
     CLONER_OT_LayerAction,
     CLONER_OT_EffectorAction,
+    CLONER_MT_AddEffector,
     CLONER_OT_ToggleFormula,
 )

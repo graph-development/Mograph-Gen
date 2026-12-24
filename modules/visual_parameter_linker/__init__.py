@@ -1942,50 +1942,42 @@ def draw_compile_controls(layout, tree):
         op.tree_name = tree.name
 
 
-class VPL_PT_ViewportSliders(Panel):
-    bl_label = "Parameter Linker"
-    bl_idname = "VPL_PT_ViewportSliders"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Param Linker"
+def draw(layout, context, fold):
+    scene = context.scene
 
-    def draw(self, context):
-        layout = self.layout
-        scene = context.scene
+    row = layout.row(align=True)
+    row.scale_y = 1.3
+    row.operator("visual_parameter_linker.create_starter_rig", icon="NODETREE")
+    row.operator("visual_parameter_linker.evaluate_now", text="", icon="FILE_REFRESH")
 
-        row = layout.row(align=True)
-        row.scale_y = 1.3
-        row.operator("visual_parameter_linker.create_starter_rig", icon="NODETREE")
-        row.operator("visual_parameter_linker.evaluate_now", text="", icon="FILE_REFRESH")
+    trees = [ng for ng in bpy.data.node_groups if ng.bl_idname == TREE_IDNAME]
+    if not trees:
+        box = layout.box()
+        box.label(text="No Parameter Linker graphs yet.", icon="INFO")
+        return
 
-        trees = [ng for ng in bpy.data.node_groups if ng.bl_idname == TREE_IDNAME]
-        if not trees:
-            box = layout.box()
-            box.label(text="No Parameter Linker graphs yet.", icon="INFO")
-            return
+    for ng in trees:
+        box = layout.box()
+        header = box.row(align=True)
+        header.prop(ng, "is_enabled", text="")
+        header.label(text=ng.name, icon="DRIVER")
 
-        for ng in trees:
-            box = layout.box()
-            header = box.row(align=True)
-            header.prop(ng, "is_enabled", text="")
-            header.label(text=ng.name, icon="DRIVER")
+        sliders = [n for n in ng.nodes if n.bl_idname == "VPL_ND_UserSlider"]
+        if sliders:
+            col = box.column(align=True)
+            col.enabled = ng.is_enabled
+            for s_node in sliders:
+                label = s_node.slider_name.strip() or s_node.name
+                if s_node.prop_key in scene:
+                    col.prop(scene, _quote(s_node.prop_key), text=label, slider=True)
+                else:
+                    col.label(text=f"{label}: waiting for first update")
+        else:
+            sub = box.row()
+            sub.enabled = False
+            sub.label(text="Add User Slider nodes in graph to control here.")
 
-            sliders = [n for n in ng.nodes if n.bl_idname == "VPL_ND_UserSlider"]
-            if sliders:
-                col = box.column(align=True)
-                col.enabled = ng.is_enabled
-                for s_node in sliders:
-                    label = s_node.slider_name.strip() or s_node.name
-                    if s_node.prop_key in scene:
-                        col.prop(scene, _quote(s_node.prop_key), text=label, slider=True)
-                    else:
-                        col.label(text=f"{label}: waiting for first update")
-            else:
-                sub = box.row()
-                sub.enabled = False
-                sub.label(text="Add User Slider nodes in graph to control here.")
-
-            draw_compile_controls(box, ng)
+        draw_compile_controls(box, ng)
 
 
 class VPL_PT_NodeEditor(Panel):
@@ -2076,7 +2068,6 @@ CLASSES = (
     VPL_OT_CompileDrivers,
     VPL_OT_RemoveDrivers,
     VPL_OT_SendToLinker,
-    VPL_PT_ViewportSliders,
     VPL_PT_NodeEditor,
 )
 

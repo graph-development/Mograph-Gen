@@ -10,9 +10,9 @@ import math
 import bpy
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, PointerProperty, StringProperty
-from bpy.types import Operator, Panel, PropertyGroup
+from bpy.types import Operator, PropertyGroup
 
-from . import formula, stack
+from . import appearance, distribution, fields, formula, morph, motion, packing, stack
 
 
 NODE_GROUP_NAME = "ProceduralCloner_GN"
@@ -20,11 +20,12 @@ MODIFIER_NAME = "Procedural Cloner"
 
 # Bump whenever the node tree changes. Older trees are upgraded in place
 # (socket identifiers are kept, so users' values and keyframes survive).
-TREE_VERSION = 6
+TREE_VERSION = 11
 
 ATTR_ROT = "cloner_rot"
 ATTR_WEIGHT = "cloner_weight"
 ATTR_INDEX = "cloner_index"
+ATTR_HOME = "cloner_home"          # where the clone stands before any effector moves it (In/Out sorts by it)
 ATTR_DELAY_W = "cloner_delay_w"
 ATTR_DELAY_V = "cloner_delay_v"
 ATTR_SCALE = "cloner_scale"
@@ -45,10 +46,25 @@ _IMG = "NodeSocketImage"
 _S = "NodeSocketString"
 _M = "NodeSocketMaterial"
 
+FIELD_SPECS = (
+    ("Falloff Shape", _I, 0, 0, 6, "NONE"),
+    ("Effector Object", _O, None, None, None, "NONE"),
+    ("Falloff Radius", _F, 3.0, 0.001, None, "DISTANCE"),
+    ("Falloff Softness", _F, 0.75, 0.0, 1.0, "FACTOR"),
+    ("Falloff Invert", _B, False, None, None, "NONE"),
+    ("Noise Scale", _F, 0.5, 0.0, None, "NONE"),
+    ("Noise Speed", _F, 0.5, None, None, "NONE"),
+    ("Noise Contrast", _F, 2.0, 0.0, None, "NONE"),
+    ("Noise Seed", _I, 0, None, None, "NONE"),
+)
+RING_SPEC = ("Ring Width", _F, 0.25, 0.001, 1.0, "FACTOR")
+
 INPUT_SPECS = (
     # General
-    ("Mode", _I, 0, 0, 7, "NONE"),
+    ("Mode", _I, 0, 0, 11, "NONE"),
     ("Source Object", _O, None, None, None, "NONE"),
+    # Off: clones sit on the cloner. On (every project from before 2.0): they keep the source's place
+    ("Follow Source", _B, False, None, None, "NONE"),
     ("Realize Instances", _B, False, None, None, "NONE"),
     # Written by sync_material: the material in the cloner's own slot
     ("Use Clone Material", _B, False, None, None, "NONE"),
@@ -101,16 +117,8 @@ INPUT_SPECS = (
     ("Text Depth", _F, 0.1, 0.0, None, "DISTANCE"),
     ("Text Center", _B, True, None, None, "NONE"),
     # Falloff field
-    ("Falloff Shape", _I, 0, 0, 2, "NONE"),
-    ("Effector Object", _O, None, None, None, "NONE"),
-    ("Falloff Radius", _F, 3.0, 0.001, None, "DISTANCE"),
-    ("Falloff Softness", _F, 0.75, 0.0, 1.0, "FACTOR"),
-    ("Falloff Invert", _B, False, None, None, "NONE"),
-    ("Noise Scale", _F, 0.5, 0.0, None, "NONE"),
-    ("Noise Speed", _F, 0.5, None, None, "NONE"),
-    ("Noise Contrast", _F, 2.0, 0.0, None, "NONE"),
-    ("Noise Seed", _I, 0, None, None, "NONE"),
-    # Field layers on the falloff (see layers.py); Curve/Ramp are lookup tables
+    *FIELD_SPECS,
+    # Field layers on the falloff (see stack.py); Curve/Ramp are lookup tables
     ("Layer 1 Type", _I, 0, 0, 6, "NONE"),
     ("Layer 1 A", _F, 0.0, None, None, "NONE"),
     ("Layer 1 B", _F, 1.0, None, None, "NONE"),
@@ -239,6 +247,72 @@ INPUT_SPECS = (
     ("Lag Use Falloff", _B, False, None, None, "NONE"),
     ("Lag Strength", _F, 0.8, 0.0, 0.99, "FACTOR"),
     ("Lag Spring", _F, 0.3, 0.0, 0.95, "FACTOR"),
+    # New sockets follow all version 6 inputs.
+    RING_SPEC,
+    # Distribution inputs are separate from the existing Volume effector.
+    ("Fill Object", _O, None, None, None, "NONE"),
+    ("Fill Count", _I, 100, 1, 100000, "NONE"),
+    ("Fill Seed", _I, 0, None, None, "NONE"),
+    ("Fill Attempts", _I, 8, 1, 32, "NONE"),
+    ("Source Collection", "NodeSocketCollection", None, None, None, "NONE"),
+    ("Collection Seed", _I, 0, None, None, "NONE"),
+    ("Collection Layout", _I, 0, 0, 6, "NONE"),
+    ("Color Enable", _B, False, None, None, "NONE"),
+    ("Color Driver", _I, 0, 0, 2, "NONE"),
+    ("Color A", "NodeSocketColor", (0.025, 0.12, 0.85, 1.0), None, None, "NONE"),
+    ("Color B", "NodeSocketColor", (1.0, 0.28, 0.04, 1.0), None, None, "NONE"),
+    ("Color Strength", _F, 1.0, 0.0, 1.0, "FACTOR"),
+    ("Color Seed", _I, 0, None, None, "NONE"),
+    ("Color Material", _B, True, None, None, "NONE"),
+    ("Visibility Enable", _B, False, None, None, "NONE"),
+    ("Visibility Driver", _I, 0, 0, 2, "NONE"),
+    ("Visibility Threshold", _F, 0.5, 0.0, 1.0, "FACTOR"),
+    ("Visibility Invert", _B, False, None, None, "NONE"),
+    ("Visibility Seed", _I, 0, None, None, "NONE"),
+    ("Field 2 Enable", _B, False, None, None, "NONE"),
+    ("Field Blend", _I, 0, 0, 4, "NONE"),
+    *(("Field 2 " + name, *spec) for name, *spec in (*FIELD_SPECS, RING_SPEC)),
+    ("Field 1 Enable", _B, True, None, None, "NONE"),
+    *(entry for n in ("Field 3 ", "Field 4 ") for entry in (
+        (n + "Enable", _B, False, None, None, "NONE"), (n + "Blend", _I, 0, 0, 4, "NONE"),
+        *((n + name, *spec) for name, *spec in (*FIELD_SPECS, RING_SPEC)))),
+    # Collection, Stack and Split Grid: which object comes next
+    ("Collection Order", _I, 0, 0, 1, "NONE"),
+    # Stack
+    ("Stack Count", _I, 8, 1, 10000, "NONE"),
+    ("Stack Axis", _I, 0, 0, 2, "NONE"),
+    ("Stack Gap", _F, 0.1, None, None, "DISTANCE"),
+    ("Stack Random", _F, 0.5, 0.0, 0.95, "FACTOR"),
+    ("Stack Seed", _I, 0, None, None, "NONE"),
+    ("Stack Center", _B, True, None, None, "NONE"),
+    ("Stack Floor", _B, True, None, None, "NONE"),
+    # Split Grid
+    ("Split Count", _I, 20, 1, 2000, "NONE"),
+    ("Split Width", _F, 6.0, 0.01, None, "DISTANCE"),
+    ("Split Height", _F, 4.0, 0.01, None, "DISTANCE"),
+    ("Split Gap", _F, 0.05, 0.0, None, "DISTANCE"),
+    ("Split Variety", _F, 0.6, 0.0, 1.0, "FACTOR"),
+    ("Split Seed", _I, 0, None, None, "NONE"),
+    ("Split Motion", _F, 0.0, 0.0, 1.0, "FACTOR"),
+    ("Split Speed", _F, 0.2, None, None, "NONE"),
+    # Morph to a second layout
+    ("Morph Enable", _B, False, None, None, "NONE"),
+    ("Morph Layout", _I, 2, 0, 6, "NONE"),
+    ("Morph Amount", _F, 0.0, 0.0, 1.0, "FACTOR"),
+    ("Morph Stagger", _F, 0.5, 0.0, 5.0, "NONE"),
+    ("Morph Scatter", _F, 0.0, 0.0, None, "DISTANCE"),
+    ("Morph Random", _B, False, None, None, "NONE"),
+    # Auto Motion effector
+    ("Motion Enable", _B, False, None, None, "NONE"),
+    ("Motion Use Falloff", _B, False, None, None, "NONE"),
+    ("Motion Type", _I, 0, 0, 2, "NONE"),
+    ("Motion Speed", _F, 0.5, None, None, "NONE"),
+    ("Motion Offset", _F, 1.0, None, None, "NONE"),
+    ("Motion Seed", _I, 0, None, None, "NONE"),
+    ("Motion Position", _V, (0.0, 0.0, 0.3), None, None, "TRANSLATION"),
+    ("Motion Rotation", _V, (0.0, 0.0, 0.0), None, None, "EULER"),
+    ("Motion Scale", _V, (0.0, 0.0, 0.0), None, None, "NONE"),
+    ("Motion Turn", _V, (0.0, 0.0, 2 * math.pi), None, None, "EULER"),
 )
 
 
@@ -265,9 +339,51 @@ def _active_output(node, *names):
     return node.outputs[names[0]]
 
 
+_INPUT_TIPS = {
+    "Ring Width": "Thickness of the tube as a fraction of the ring radius",
+    "Fill Object": "Choose a closed mesh with outward-facing normals",
+    "Fill Count": "Maximum number of clones to place inside the mesh",
+    "Fill Seed": "Change the sample positions without changing the target mesh",
+    "Fill Attempts": "Test more positions to fill thin shapes, at the cost of more work",
+    "Source Collection": "Pick one child per clone. Keep the cloner outside this collection",
+    "Collection Seed": "Change the choice of objects without moving the points",
+    "Field 1 Enable": "Switch this field on or off",
+    "Field 2 Enable": "Switch this field on or off",
+    "Field 3 Enable": "Switch this field on or off",
+    "Field 4 Enable": "Switch this field on or off",
+    "Color Enable": "Give each clone a color between A and B",
+    "Color A": "Color at zero weight",
+    "Color B": "Color at full weight",
+    "Color Seed": "Change the random colors",
+    "Color Strength": "Scale the blend from A towards B",
+    "Color Material": "Use the built-in shader. Turn off to read cloner_color in your own material",
+    "Visibility Enable": "Hide whole clones in the viewport and render",
+    "Visibility Threshold": "Hide clones with a value below this cutoff",
+    "Visibility Invert": "Swap which clones are visible",
+    "Visibility Seed": "Change the random visibility pattern",
+    "Stack Gap": "Space between two clones. A negative value lets them overlap",
+    "Stack Random": "How much smaller some of the clones are",
+    "Stack Floor": "All clones stand on the same height. Off: their middles line up",
+    "Split Count": "Number of tiles",
+    "Split Variety": "0 cuts every tile in the middle. 1 mixes big and small tiles",
+    "Split Motion": "The cuts between the tiles move by themselves",
+    "Split Speed": "Moves per second",
+    "Morph Amount": "0 is the first layout, 1 is the second one",
+    "Morph Stagger": "0 moves all clones together. More lets them leave one after another",
+    "Morph Scatter": "How far the clones fly apart on their way",
+    "Morph Random": "The clones leave in a random order",
+    "Motion Speed": "Moves or turns per second",
+    "Motion Offset": "How far the wave has moved on at the last clone. 0 moves all clones together",
+    "Motion Seed": "Change the random moves",
+    "Motion Turn": "The angle of one turn, for each axis",
+}
+
+
 def _sync_interface(nt):
     """Make the tree's interface match INPUT_SPECS without recreating sockets
-    that already exist, so modifier values and keyframes keep working."""
+    that already exist, so modifier values and keyframes keep working.
+    Returns the inputs that are new, with their defaults."""
+    added = {}
     iface = nt.interface
     sockets = [it for it in iface.items_tree if it.item_type == "SOCKET"]
 
@@ -289,8 +405,12 @@ def _sync_interface(nt):
             sock = None
         if sock is None:
             sock = iface.new_socket(name=name, in_out="INPUT", socket_type=stype)
+            tip = _INPUT_TIPS.get(name) or _INPUT_TIPS.get(name[8:] if name.startswith("Field ") else "")
+            if tip and hasattr(sock, "description"):
+                sock.description = tip
             if default is not None and hasattr(sock, "default_value"):
                 sock.default_value = default
+                added[name] = default
         if subtype != "NONE" and hasattr(sock, "subtype"):
             try:
                 sock.subtype = subtype
@@ -300,6 +420,7 @@ def _sync_interface(nt):
             sock.min_value = min_v
         if max_v is not None and hasattr(sock, "max_value"):
             sock.max_value = max_v
+    return added
 
 
 class _Builder:
@@ -613,26 +734,47 @@ def _build_nodes(nt):
     # -------------------------------------------------------------------
     # 6. MODE SWITCH + INSTANCING + CLONE INDEX
     # -------------------------------------------------------------------
-    points = b.index_switch("GEOMETRY", I("Mode"), [lin_geo, grid_geo, rad_geo, spl_geo, srf_geo,
-                                                     hc_geo, mir_geo, txt_geo], (1600, 400))
+    fill_geo = distribution.volume(b, I)
+    layouts = [lin_geo, grid_geo, rad_geo, spl_geo, srf_geo, hc_geo]
+    is_collection = b.compare("INT", "GREATER_EQUAL", I("Mode"), 9, (1400, -450))
+    is_packed = b.compare("INT", "GREATER_EQUAL", I("Mode"), packing.STACK, (1400, -600))
+    children, pick = distribution.collection(b, I)
 
-    src = b.object_info(I("Source Object"), (1600, 150))
     is_mirror = b.compare("INT", "EQUAL", I("Mode"), 6, (1400, -50))
+    # Clones keep the source's own turn and size. Its place only counts with
+    # Follow Source, and in Mirror mode, where the cloner is the mirror.
+    there = b.object_info(I("Source Object"), (900, 100))
+    here = b.object_info(I("Source Object"), (900, -150))
+    here.transform_space = "ORIGINAL"
+    turned = b.node("GeometryNodeTransform", (1100, -150))
+    for name in ("Geometry", "Rotation", "Scale"):
+        b.feed(turned.inputs[name], here.outputs[name])
+    src_geo = b.switch("GEOMETRY", b.boolean("OR", is_mirror, I("Follow Source"), (900, -350)),
+                       turned.outputs["Geometry"], there.outputs["Geometry"], (1200, 50))
     is_text = b.compare("INT", "EQUAL", I("Mode"), 7, (1400, -150))
+    kids, boxes = packing.kids(b, I, src_geo)
+    children = b.switch("GEOMETRY", is_packed, children, kids, (1300, 1900))
+    coll_geo = b.index_switch("GEOMETRY", I("Collection Layout"), layouts + [fill_geo], (1300, 700))
+    points = b.index_switch("GEOMETRY", I("Mode"), layouts + [mir_geo, txt_geo, fill_geo, coll_geo, packing.stack(b, I, boxes, pick),
+                                                              packing.split(b, I, boxes, pick)], (1600, 400))
+    morph_geo = b.index_switch("GEOMETRY", I("Morph Layout"), layouts + [fill_geo], (1300, 1000))
+    points, morphing = morph.build(b, I, points, morph_geo, is_mirror, is_text)
     inst = b.node("GeometryNodeInstanceOnPoints", (1800, 300))
     b.feed(inst.inputs["Points"], points)
     # Text mode clones the letters themselves, one per point.
     # A material on the cloner itself replaces the source's materials.
     paint = b.node("GeometryNodeSetMaterial", (1700, 200))
-    b.feed(paint.inputs["Geometry"], b.switch("GEOMETRY", is_text, src.outputs["Geometry"], letters, (1500, 200)))
+    source = b.switch("GEOMETRY", is_text, src_geo, letters, (1300, 200))
+    b.feed(paint.inputs["Geometry"], b.switch("GEOMETRY", is_collection, source, children, (1500, 200)))
     b.feed(paint.inputs["Selection"], I("Use Clone Material"))
     b.feed(paint.inputs["Material"], I("Clone Material"))
-    b.feed(inst.inputs["Instance"], paint.outputs["Geometry"])
-    b.feed(inst.inputs["Pick Instance"], is_text)
-    b.feed(inst.inputs["Instance Index"], b.index((1600, -250)))
+    b.feed(inst.inputs["Instance"], appearance.paint(b, I, paint.outputs["Geometry"]))
+    b.feed(inst.inputs["Pick Instance"], b.boolean("OR", is_text, is_collection, (1600, -450)))
+    b.feed(inst.inputs["Instance Index"], b.switch("INT", is_collection, b.index((1400, -250)), pick, (1600, -250)))
     b.feed(inst.inputs["Rotation"], b.read(ATTR_ROT, "FLOAT_VECTOR", (1600, 0)))
-    # Mirror mode flips clones with negative scale.
-    b.feed(inst.inputs["Scale"], b.switch("VECTOR", is_mirror, (1.0, 1.0, 1.0),
+    # Mirror mode flips clones with negative scale. Stack, Split Grid and Morph size them.
+    sized = b.boolean("OR", b.boolean("OR", is_mirror, is_packed, (1400, -700)), morphing, (1500, -700))
+    b.feed(inst.inputs["Scale"], b.switch("VECTOR", sized, (1.0, 1.0, 1.0),
                                           b.read(ATTR_SCALE, "FLOAT_VECTOR", (1400, -300)), (1600, -100)))
     clones = inst.outputs["Instances"]
 
@@ -642,49 +784,13 @@ def _build_nodes(nt):
                       b.math("MAXIMUM", b.math("SUBTRACT", _active_output(size, "Instance Count"), 1.0,
                                                (2000, -100)), 1.0, (2150, -100)), (2300, -150))
     clones = b.store(clones, ATTR_INDEX, "FLOAT", "INSTANCE", norm_idx, (2300, 300))
+    clones = b.store(clones, ATTR_HOME, "FLOAT_VECTOR", "INSTANCE", b.position((2150, 450)), (2300, 450))
+    clones = packing.remember_size(b, clones)
 
     # -------------------------------------------------------------------
-    # 7. FALLOFF FIELD (Sphere / Plane / Noise) -> evaluated per position
+    # 7. FIELDS (blended one after the other) -> evaluated per position
     # -------------------------------------------------------------------
-    y = -2400
-    gz = b.object_info(I("Effector Object"), (-600, y))
-    gz_scale = b.vmath("DOT_PRODUCT", b.vmath("ABSOLUTE", gz.outputs["Scale"], loc=(-400, y - 300)),
-                       (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), (-250, y - 300))
-    # An empty gizmo slot reports zero scale; Sphere/Plane then do nothing.
-    has_gizmo = b.compare("FLOAT", "GREATER_THAN", gz_scale, 1e-6, (-100, y - 300))
-
-    radius = b.math("MULTIPLY", I("Falloff Radius"), gz_scale, (-100, y - 450))
-    soft = b.math("MAXIMUM", I("Falloff Softness"), 0.001, (-250, y - 600))
-    inner = b.math("MULTIPLY", radius, b.math("SUBTRACT", 1.0, soft, (-100, y - 600)), (50, y - 550))
-
-    pos = b.position((-400, y))
-    rel = b.vmath("SUBTRACT", pos, gz.outputs["Location"], (-250, y))
-
-    w_sphere = b.map_range(b.vmath("LENGTH", rel, loc=(-100, y)), inner, radius, 1.0, 0.0, (200, y))
-
-    plane_n = b.node("ShaderNodeVectorRotate", (-100, y - 150), rotation_type="EULER_XYZ")
-    plane_n.inputs["Vector"].default_value = (0.0, 0.0, 1.0)
-    b.feed(_active_input(plane_n, "Rotation"), gz.outputs["Rotation"])
-    w_plane = b.map_range(b.vmath("DOT_PRODUCT", rel, plane_n.outputs["Vector"], (50, y - 150)),
-                          inner, radius, 1.0, 0.0, (200, y - 150))
-
-    scene_time = b.node("GeometryNodeInputSceneTime", (-400, y - 800))
-    w_time = b.math("ADD", b.math("MULTIPLY", scene_time.outputs["Seconds"], I("Noise Speed"), (-250, y - 800)),
-                    b.math("MULTIPLY", I("Noise Seed"), 7.31, (-250, y - 950)), (-100, y - 850))
-    noise = b.node("ShaderNodeTexNoise", (50, y - 800), noise_dimensions="4D")
-    b.feed(noise.inputs["Vector"], rel)
-    b.feed(_active_input(noise, "W"), w_time)
-    b.feed(_active_input(noise, "Scale"), I("Noise Scale"))
-    noise_fac = _active_output(noise, "Factor", "Fac")
-    w_noise = b.math("ADD", b.math("MULTIPLY", b.math("SUBTRACT", noise_fac, 0.5, (200, y - 800)),
-                                   I("Noise Contrast"), (350, y - 800)), 0.5, (500, y - 800), clamp=True)
-
-    w_shape = b.index_switch("FLOAT", I("Falloff Shape"), [w_sphere, w_plane, w_noise], (650, y - 200))
-    w_inv = b.switch("FLOAT", I("Falloff Invert"), w_shape,
-                     b.math("SUBTRACT", 1.0, w_shape, (800, y - 350)), (950, y - 200))
-    is_noise = b.compare("INT", "EQUAL", I("Falloff Shape"), 2, (800, y - 500))
-    gate = b.boolean("OR", has_gizmo, is_noise, (950, y - 450))
-    w_field = b.math("MULTIPLY", w_inv, gate, (1100, y - 250))
+    w_field = fields.build(b, I)
     w_field = _build_field_layers(b, I, w_field, (1300, y))
 
     # -------------------------------------------------------------------
@@ -785,6 +891,9 @@ def _build_nodes(nt):
 
     clones = _build_extra_effectors(b, I, clones, weight, transform)
     clones = _build_more_effectors(b, I, clones, weight, transform)
+    clones = packing.make_room(b, I, clones)
+    clones = appearance.build(b, I, clones, weight)
+    clones = morph.tidy(b, clones, morphing)
 
     # -------------------------------------------------------------------
     # 10. OPTIONAL REALIZE + OUTPUT
@@ -853,6 +962,9 @@ def _build_extra_effectors(b, I, clones, weight, transform):
     w = b.math("MULTIPLY", b.math("MULTIPLY", seconds, I("Time Speed"), (x + 150, -1400)),
                mask("Time Enable", "Time Use Falloff", x), (x + 300, -1400))
     clones = apply(clones, w, "Time", "Time Scale", x)
+
+    # -- Auto Motion ---------------------------------------------------------
+    clones = motion.effector(b, I, clones, mask("Motion Enable", "Motion Use Falloff", 18000), transform, 18200)
 
     # -- Target: turn one axis toward an object ------------------------------
     x = 5300
@@ -1211,9 +1323,18 @@ def get_or_create_cloner_node_group(force_rebuild=False):
         return nt
     if nt is None:
         nt = bpy.data.node_groups.new(NODE_GROUP_NAME, "GeometryNodeTree")
-    _sync_interface(nt)
+        nt["cloner_tree_version"] = TREE_VERSION
+    before_2_0 = nt.get("cloner_tree_version", 0) < 9
+    added = _sync_interface(nt)
     _build_nodes(nt)
     nt["cloner_tree_version"] = TREE_VERSION
+    if before_2_0:
+        added["Follow Source"] = True
+    for obj in bpy.data.objects if added else ():               # Blender starts a new input at zero in old projects
+        for mod in obj.modifiers:
+            if mod.type == "NODES" and mod.node_group == nt:
+                for name, value in added.items():
+                    set_input(mod, name, value)
     return nt
 
 
@@ -1266,7 +1387,15 @@ def set_input(mod, name, val):
     else:
         mod[ident] = val
     mod.id_data.update_tag()
+    if isinstance(val, (bpy.types.Object, bpy.types.Collection)):
+        mod.node_group = mod.node_group                     # Blender has to see that the cloner now needs this object
     return True
+
+
+def input_path(mod, name):
+    """The data path of an input, to put keyframes on it."""
+    holder, prop = _input_holder(mod, _ident(mod.node_group, name))
+    return holder.path_from_id("value") if prop == "value" else f'modifiers["{mod.name}"]{prop}'
 
 
 def draw_input(layout, mod, name, text=None, **kwargs):
@@ -1293,12 +1422,25 @@ def get_cloner_modifier(obj):
 
 ENUM_SOCKETS = {
     "mode": "Mode",
+    "collection_layout": "Collection Layout",
     "falloff_shape": "Falloff Shape",
+    "second_shape": "Field 2 Falloff Shape",
+    "field_blend": "Field Blend",
+    "third_shape": "Field 3 Falloff Shape",
+    "third_blend": "Field 3 Blend",
+    "fourth_shape": "Field 4 Falloff Shape",
+    "fourth_blend": "Field 4 Blend",
+    "color_driver": "Color Driver",
+    "visibility_driver": "Visibility Driver",
     "spline_count_mode": "Spline Count Mode",
     "surface_mode": "Surface Mode",
     "shader_pattern": "Shader Pattern",
     "sound_mode": "Sound Mode",
     "target_axis": "Target Axis",
+    "collection_order": "Collection Order",
+    "stack_axis": "Stack Axis",
+    "morph_to": "Morph Layout",
+    "motion_type": "Motion Type",
 }
 
 
@@ -1322,6 +1464,11 @@ def _set_hidden(ob, hidden):
         ob.hide_viewport = hidden
     if ob.hide_render != hidden:
         ob.hide_render = hidden
+
+
+def uses_collection(cfg, mod):
+    """The clones come from a collection, not from one source object."""
+    return cfg.mode == "COLLECTION" or cfg.mode in {"STACK", "SPLIT"} and bool(get_input(mod, "Source Collection"))
 
 
 def clone_material(obj):
@@ -1348,7 +1495,7 @@ def sync_side_effects(obj):
     cfg = obj.procedural_cloner
 
     source = get_input(mod, "Source Object")
-    if source == obj:
+    if source == obj or uses_collection(cfg, mod):
         source = None
     previous = cfg.last_source
     if previous is not None and previous != source and previous != obj:
@@ -1358,11 +1505,15 @@ def sync_side_effects(obj):
     if cfg.last_source != source:
         cfg.last_source = source
 
-    gizmo = get_input(mod, "Effector Object")
-    if gizmo is not None and gizmo.type == "EMPTY" and cfg.falloff_shape in {"SPHERE", "PLANE"}:
-        radius = get_input(mod, "Falloff Radius", 1.0)
-        if abs(gizmo.empty_display_size - radius) > 1e-6:
-            gizmo.empty_display_size = radius
+    fields.forget_deleted(obj, mod)
+    for prefix, shape in zip(fields.SLOTS, (getattr(cfg, p) for p in fields.SHAPE_PROPS)):
+        gizmo = get_input(mod, prefix + "Effector Object")
+        if gizmo and gizmo.type == "EMPTY" and shape != "NOISE" and not gizmo.library:
+            radius = get_input(mod, prefix + "Falloff Radius", 1.0)
+            if abs(gizmo.empty_display_size - radius) > 1e-6:
+                gizmo.empty_display_size = radius
+            if gizmo.get("mf_field") and gizmo.empty_display_type != fields.DISPLAY[shape]:
+                gizmo.empty_display_type = fields.DISPLAY[shape]
 
 
 def _on_enum_update(self, context):
@@ -1395,6 +1546,7 @@ def _on_depsgraph_update(scene, depsgraph):
                 ob = idb.original
                 if ob.procedural_cloner.is_cloner:
                     sync_side_effects(ob)
+                    stack.remember(ob)
             elif isinstance(idb, bpy.types.Mesh) and not idb.original.vertices:
                 # Adding a material slot can tag only the cloner's (empty) mesh.
                 mesh = idb.original
@@ -1420,6 +1572,8 @@ def _upgrade_file():
             write_enums(obj)
             stack.write_layers(obj)
             sync_side_effects(obj)
+    for obj in _all_cloners():
+        stack.remember(obj)
     return None
 
 
@@ -1442,20 +1596,25 @@ class CLONER_PG_ObjectSettings(PropertyGroup):
             ("HONEYCOMB", "Honeycomb", "Clone in rows where every other row is shifted by half a step", "MESH_CIRCLE", 5),
             ("MIRROR", "Mirror", "Mirror the source across the cloner's X, Y and Z planes", "MOD_MIRROR", 6),
             ("TEXT", "Text", "Type a text; every letter becomes its own clone", "FONT_DATA", 7),
+            ("VOLUME", "Volume", "Scatter clones inside a closed mesh", "MESH_CUBE", 8),
+            ("COLLECTION", "Collection", "Clone the objects of a collection", "OUTLINER_COLLECTION", 9),
+            ("STACK", "Stack", "Side by side without gaps or overlaps, also when the clones have different sizes", "ALIGN_JUSTIFY", 10),
+            ("SPLIT", "Split Grid", "Cut a rectangle into random tiles. Every clone fills its tile", "MOD_BUILD", 11),
         ],
         default="LINEAR",
         update=_on_enum_update,
     )
-    falloff_shape: EnumProperty(
-        name="Falloff Shape",
-        items=[
-            ("SPHERE", "Sphere", "Weight fades out from the gizmo's centre", "SPHERE", 0),
-            ("PLANE", "Plane", "Weight fades along the gizmo's local Z arrow", "EMPTY_SINGLE_ARROW", 1),
-            ("NOISE", "Noise", "Animated 3D noise field (gizmo optional, moves the pattern)", "FORCE_TURBULENCE", 2),
-        ],
-        default="SPHERE",
-        update=_on_enum_update,
-    )
+    collection_layout: EnumProperty(name="Layout", items=distribution.LAYOUTS, default="LINEAR", update=_on_enum_update)
+    color_driver: EnumProperty(name="Color By", items=appearance.DRIVERS, default="INDEX", update=_on_enum_update)
+    visibility_driver: EnumProperty(name="Show By", items=appearance.DRIVERS, default="INDEX", update=_on_enum_update)
+    falloff_shape: EnumProperty(name="Shape", items=fields.SHAPES, default="SPHERE", update=_on_enum_update)
+    second_shape: EnumProperty(name="Shape", items=fields.SHAPES, default="SPHERE", update=_on_enum_update)
+    third_shape: EnumProperty(name="Shape", items=fields.SHAPES, default="SPHERE", update=_on_enum_update)
+    fourth_shape: EnumProperty(name="Shape", items=fields.SHAPES, default="SPHERE", update=_on_enum_update)
+    field_blend: EnumProperty(name="Blend", items=fields.BLENDS, default="ADD", update=_on_enum_update)
+    third_blend: EnumProperty(name="Blend", items=fields.BLENDS, default="ADD", update=_on_enum_update)
+    fourth_blend: EnumProperty(name="Blend", items=fields.BLENDS, default="ADD", update=_on_enum_update)
+    field_closed: StringProperty(options={"HIDDEN"})
     spline_count_mode: EnumProperty(
         name="Distribution",
         items=[
@@ -1500,10 +1659,17 @@ class CLONER_PG_ObjectSettings(PropertyGroup):
         default="X",
         update=_on_enum_update,
     )
+    collection_order: EnumProperty(name="Pick", default="RANDOM", update=_on_enum_update, items=[
+        ("RANDOM", "Random", "A random object for every clone", 0), ("ORDER", "In Order", "One after another, by name", 1)])
+    stack_axis: EnumProperty(name="Direction", default="X", update=_on_enum_update,
+                             items=[("X", "X", "From left to right", 0), ("Y", "Y", "From front to back", 1), ("Z", "Z", "On top of each other", 2)])
+    morph_to: EnumProperty(name="Morph To", description="The second layout", items=distribution.LAYOUTS, default="RADIAL", update=_on_enum_update)
+    motion_type: EnumProperty(name="Motion", items=motion.KINDS, default="WIGGLE", update=_on_enum_update)
     field_layers: CollectionProperty(type=stack.CLONER_PG_FieldLayer)
     shapes: PointerProperty(type=bpy.types.NodeTree, options={"HIDDEN"})
-    effector_order: StringProperty(options={"HIDDEN"})
-    effector_closed: StringProperty(default="step,random,shader,sound,time,formula,volume,path,target,push,lag",
+    effector_order: StringProperty(options={"HIDDEN"})      # not used any more, but Takes of older files may name it
+    effector_shown: StringProperty(options={"HIDDEN"})
+    effector_closed: StringProperty(default="step,random,shader,sound,time,motion,formula,volume,path,target,push,lag,color,visibility",
                                     options={"HIDDEN"})
     formula: StringProperty(
         name="Formula", default=formula.DEFAULT, update=formula.on_formula_update,
@@ -1527,7 +1693,7 @@ def _find_active_cloner(context):
     obj = context.active_object
     if obj and obj.procedural_cloner.is_cloner:
         return obj
-    return None
+    return fields.owner_of(obj)
 
 
 class CLONER_OT_CreateCloner(Operator):
@@ -1548,6 +1714,7 @@ class CLONER_OT_CreateCloner(Operator):
         if source and not source.select_get():
             source = None
         others = [o for o in context.selected_objects if o != source]
+        source = fields.owner_of(source) or source              # the handle of a field stands for its cloner
         if source and source.procedural_cloner.is_cloner:
             mod = get_cloner_modifier(source)
             source = get_input(mod, "Source Object") if mod else None
@@ -1586,34 +1753,28 @@ class CLONER_OT_CreateCloner(Operator):
         return {"FINISHED"}
 
 
-class CLONER_OT_AddFalloffGizmo(Operator):
-    bl_idname = "procedural_cloner.add_falloff_gizmo"
-    bl_label = "Create Falloff Gizmo"
-    bl_description = "Create an Empty matching the falloff shape and link it as the gizmo"
+class CLONER_OT_UseSelected(Operator):
+    bl_idname = "procedural_cloner.use_selected"
+    bl_label = "Use the Selected Objects"
+    bl_description = "Clone all the other selected objects"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
-        return get_cloner_modifier(_find_active_cloner(context)) is not None
+        obj = _find_active_cloner(context)
+        return context.mode == "OBJECT" and get_cloner_modifier(obj) is not None and any(o != obj for o in context.selected_objects)
 
     def execute(self, context):
         cloner = _find_active_cloner(context)
-        mod = get_cloner_modifier(cloner)
-        cfg = cloner.procedural_cloner
-
-        gizmo = bpy.data.objects.new(f"{cloner.name}_Falloff", None)
-        gizmo.empty_display_type = {"SPHERE": "SPHERE", "PLANE": "SINGLE_ARROW"}.get(cfg.falloff_shape, "PLAIN_AXES")
-        gizmo.empty_display_size = get_input(mod, "Falloff Radius", 1.0)
-        gizmo.location = cloner.matrix_world.translation.copy()
-        context.collection.objects.link(gizmo)
-
-        set_input(mod, "Effector Object", gizmo)
-        set_input(mod, "Effector Enable", True)
-
-        for o in context.selected_objects:
-            o.select_set(False)
-        gizmo.select_set(True)
-        context.view_layer.objects.active = gizmo
+        chosen = [o for o in context.selected_objects if not o.procedural_cloner.is_cloner and fields.owner_of(o) is None]
+        if not chosen:
+            self.report({"WARNING"}, "Select the objects first, then hold Shift and click the cloner")
+            return {"CANCELLED"}
+        coll = bpy.data.collections.new("Clones of " + cloner.name)
+        for obj in chosen:
+            coll.objects.link(obj)
+        set_input(get_cloner_modifier(cloner), "Source Collection", coll)
+        sync_side_effects(cloner)
         return {"FINISHED"}
 
 
@@ -1655,16 +1816,41 @@ class CLONER_OT_ConvertToObjects(Operator):
     def execute(self, context):
         cloner = _find_active_cloner(context)
         mod = get_cloner_modifier(cloner)
-        if get_input(mod, "Source Object") is None and cloner.procedural_cloner.mode != "TEXT":
+        cfg = cloner.procedural_cloner
+        if uses_collection(cfg, mod):
+            error = distribution.collection_error(cloner, get_input(mod, "Source Collection"))
+            if error:
+                self.report({"WARNING"}, error)
+                return {"CANCELLED"}
+        elif get_input(mod, "Source Object") is None and cfg.mode != "TEXT":
             self.report({"WARNING"}, "Cloner has no Source Object to apply")
             return {"CANCELLED"}
+        layout = cfg.collection_layout if cfg.mode == "COLLECTION" else cfg.mode
+        if layout == "VOLUME":
+            target = get_input(mod, "Fill Object")
+            if not target or target == cloner or target.type != "MESH":
+                self.report({"WARNING"}, "Choose a closed mesh to fill before applying")
+                return {"CANCELLED"}
         last = formula.realize_modifier(cloner)
+        old_main = get_input(mod, "Realize Instances")
+        old_last = get_input(last, "Realize Instances")
         set_input(mod, "Realize Instances", last == mod)
         if last != mod:
             set_input(last, "Realize Instances", True)
-        deps = context.evaluated_depsgraph_get()
-        mesh = bpy.data.meshes.new_from_object(cloner.evaluated_get(deps), preserve_all_data_layers=True,
-                                               depsgraph=deps)
+        try:
+            deps = context.evaluated_depsgraph_get()
+            mesh = bpy.data.meshes.new_from_object(cloner.evaluated_get(deps), preserve_all_data_layers=True,
+                                                   depsgraph=deps)
+            if not mesh.vertices and (layout == "VOLUME" or cfg.mode == "COLLECTION"
+                                      or get_input(mod, "Visibility Enable")):
+                bpy.data.meshes.remove(mesh)
+                raise ValueError("No visible mesh to apply. Check the distribution and visibility")
+        except Exception as exc:
+            set_input(mod, "Realize Instances", old_main)
+            if last != mod:
+                set_input(last, "Realize Instances", old_last)
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
         old = cloner.data
         cloner.modifiers.clear()
         cloner.data = mesh
@@ -1672,79 +1858,6 @@ class CLONER_OT_ConvertToObjects(Operator):
             bpy.data.meshes.remove(old)
         cloner.procedural_cloner.is_cloner = False
         self.report({"INFO"}, f"Applied '{cloner.name}' to mesh")
-        return {"FINISHED"}
-
-
-class CLONER_OT_AddWeightMaterial(Operator):
-    bl_idname = "procedural_cloner.add_weight_material"
-    bl_label = "Create Weight Material"
-    bl_description = (
-        "Create a material that colours clones by cloner_weight or cloner_index "
-        "through a Color Ramp, and assign it to the clones"
-    )
-    bl_options = {"REGISTER", "UNDO"}
-
-    attribute: EnumProperty(
-        name="Drive By",
-        items=[
-            (ATTR_WEIGHT, "Falloff Weight", "Falloff weight per clone (0-1)"),
-            (ATTR_INDEX, "Clone Index", "Normalized clone index (0-1)"),
-        ],
-        default=ATTR_WEIGHT,
-    )
-
-    @classmethod
-    def poll(cls, context):
-        mod = get_cloner_modifier(_find_active_cloner(context))
-        return mod is not None and get_input(mod, "Source Object") is not None
-
-    def execute(self, context):
-        cloner = _find_active_cloner(context)
-        mod = get_cloner_modifier(cloner)
-        # A material on the cloner hides the source's, so replace that one.
-        source = cloner if clone_material(cloner) else get_input(mod, "Source Object")
-        if source.type not in {"MESH", "CURVE", "SURFACE", "META", "FONT"}:
-            self.report({"WARNING"}, "Source object cannot hold materials")
-            return {"CANCELLED"}
-
-        label = "Weight" if self.attribute == ATTR_WEIGHT else "Index"
-        mat = bpy.data.materials.new(f"Cloner {label} Shader")
-        mat.use_nodes = True
-        nodes = mat.node_tree.nodes
-        links = mat.node_tree.links
-        bsdf = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
-        if bsdf is None:
-            bsdf = nodes.new("ShaderNodeBsdfPrincipled")
-            out = next(n for n in nodes if n.type == "OUTPUT_MATERIAL")
-            links.new(bsdf.outputs[0], out.inputs["Surface"])
-
-        # Instancer = live instances; Geometry = after Realize / Apply.
-        a_inst = nodes.new("ShaderNodeAttribute")
-        a_inst.attribute_type = "INSTANCER"
-        a_inst.attribute_name = self.attribute
-        a_inst.location = (-900, 150)
-        a_geo = nodes.new("ShaderNodeAttribute")
-        a_geo.attribute_type = "GEOMETRY"
-        a_geo.attribute_name = self.attribute
-        a_geo.location = (-900, -100)
-        mx = nodes.new("ShaderNodeMath")
-        mx.operation = "MAXIMUM"
-        mx.location = (-650, 50)
-        links.new(a_inst.outputs["Fac"], mx.inputs[0])
-        links.new(a_geo.outputs["Fac"], mx.inputs[1])
-        ramp = nodes.new("ShaderNodeValToRGB")
-        ramp.location = (-450, 50)
-        ramp.color_ramp.elements[0].color = (0.05, 0.1, 0.8, 1.0)
-        ramp.color_ramp.elements[1].color = (1.0, 0.35, 0.05, 1.0)
-        links.new(mx.outputs[0], ramp.inputs["Fac"])
-        links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
-
-        if len(source.material_slots) == 0:
-            source.data.materials.append(mat)
-        else:
-            source.material_slots[0].material = mat
-        sync_material(cloner, mod)
-        self.report({"INFO"}, f"Assigned '{mat.name}' to '{source.name}' (slot 1)")
         return {"FINISHED"}
 
 
@@ -1845,9 +1958,7 @@ class CLONER_OT_BakeSound(Operator):
             self.report({"ERROR"}, f"Could not read the sound: {exc}")
             return {"CANCELLED"}
 
-        ident = _ident(mod.node_group, "Sound Level")
-        holder, prop = _input_holder(mod, ident)
-        data_path = (holder.path_from_id("value") if prop == "value" else f'modifiers["{mod.name}"]{prop}')
+        data_path = input_path(mod, "Sound Level")
         fcurves = _input_fcurves(cloner)
         if fcurves is not None:
             for fc in [fc for fc in fcurves if fc.data_path == data_path]:
@@ -1894,182 +2005,167 @@ def _cloner_and_mod(context):
     return obj, get_cloner_modifier(obj)
 
 
-class _ClonerSubPanel:
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Cloner"
-    bl_parent_id = "CLONER_PT_MainPanel"
+def draw(layout, context, fold):
+    cloner, mod = _cloner_and_mod(context)
+    row = layout.row()
+    row.scale_y = 1.3
+    row.operator("procedural_cloner.create_cloner", text="Clone Selected" if context.selected_objects and cloner is None else "New Cloner", icon="ADD")
+    if cloner is None:
+        layout.label(text="Select an object, then clone it", icon="INFO")
+        return
+    if mod is None:
+        layout.label(text="Cloner modifier is missing.", icon="ERROR")
+        layout.operator("procedural_cloner.rebuild_node_tree", text="Rebuild", icon="FILE_REFRESH")
+        return
+    cfg = cloner.procedural_cloner
+    grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+    grid.prop(cfg, "mode", expand=True)
 
-    @classmethod
-    def poll(cls, context):
-        return _cloner_and_mod(context)[1] is not None
+    box = layout.box()
+    if cfg.mode in {"COLLECTION", "STACK", "SPLIT"}:
+        many = get_input(mod, "Source Collection")
+        draw_input(box, mod, "Source Collection", text="Source" if cfg.mode == "COLLECTION" else "Collection")
+        if uses_collection(cfg, mod):
+            error = distribution.collection_error(cloner, many)
+            if error:
+                box.label(text=error, icon="ERROR")
+        if not many and [o for o in context.selected_objects if o != cloner]:
+            box.operator("procedural_cloner.use_selected", icon="RESTRICT_SELECT_OFF")
+        if many:
+            row = box.row(align=True)
+            row.prop(cfg, "collection_order", expand=True)
+            if cfg.collection_order == "RANDOM":
+                draw_input(box, mod, "Collection Seed", text="Pick Seed")
+        elif cfg.mode != "COLLECTION":
+            _draw_source(box, cfg, mod)
+        if cfg.mode == "COLLECTION":
+            box.prop(cfg, "collection_layout")
+    elif cfg.mode == "TEXT":
+        box.label(text="The letters are the clones.", icon="FONT_DATA")
+    else:
+        _draw_source(box, cfg, mod)
+    _draw_layout(box, cfg, mod, morph.source_layout(cfg))
 
+    body = fold(layout, "morph", "Morph", "MOD_SIMPLIFY")
+    if body:
+        morph.draw(body, cfg, mod, _draw_layout)
 
-class CLONER_PT_MainPanel(Panel):
-    bl_label = "Procedural Cloner"
-    bl_idname = "CLONER_PT_MainPanel"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Cloner"
-
-    def draw(self, context):
-        layout = self.layout
-        cloner, mod = _cloner_and_mod(context)
-
-        row = layout.row()
-        row.scale_y = 1.3
-        row.operator("procedural_cloner.create_cloner", text="Create Cloner from Selected", icon="ADD")
-
-        if cloner is None:
-            layout.box().label(text="Select a Cloner object to edit parameters.", icon="INFO")
-            return
-        if mod is None:
-            box = layout.box()
-            box.label(text="Cloner modifier is missing.", icon="ERROR")
-            box.operator("procedural_cloner.rebuild_node_tree", text="Rebuild", icon="FILE_REFRESH")
-            return
-
-        cfg = cloner.procedural_cloner
-        layout.separator()
-        grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
-        grid.prop(cfg, "mode", expand=True)
-
-        box = layout.box()
-        if cfg.mode == "TEXT":
-            box.label(text="The letters are the clones.", icon="FONT_DATA")
-        else:
-            draw_input(box, mod, "Source Object", text="Source")
-            if get_input(mod, "Source Object") is None:
-                box.label(text="Pick a Source object to clone.", icon="ERROR")
-        col = box.column(align=True)
-        col.label(text="Clone Material")
-        col.template_ID(cloner, "active_material", new="material.new")
-        row = box.row(align=True)
-        if cfg.mode != "TEXT":
-            row.prop(cfg, "hide_source", text="Hide Source")
-        draw_input(row, formula.realize_modifier(cloner), "Realize Instances", text="Realize")
-
-        dist = layout.box()
-        col = dist.column(align=True)
-        if cfg.mode == "LINEAR":
-            dist.label(text="Linear Distribution", icon="TRACKING_FORWARDS")
-            draw_input(dist, mod, "Linear Count", text="Count")
-            draw_input(dist, mod, "Linear Offset", text="Step Offset")
-            draw_input(dist, mod, "Linear Step Rotation", text="Step Rotation")
-        elif cfg.mode == "GRID":
-            dist.label(text="Grid Distribution", icon="MESH_GRID")
-            col = dist.column(align=True)
-            draw_input(col, mod, "Grid Count X", text="Count X")
-            draw_input(col, mod, "Grid Count Y", text="Y")
-            draw_input(col, mod, "Grid Count Z", text="Z")
-            draw_input(dist, mod, "Grid Spacing", text="Spacing")
-            draw_input(dist, mod, "Grid Center", text="Center Grid")
-        elif cfg.mode == "RADIAL":
-            dist.label(text="Radial Distribution", icon="MESH_CIRCLE")
-            draw_input(dist, mod, "Radial Count", text="Count")
-            draw_input(dist, mod, "Radial Radius", text="Radius")
-            draw_input(dist, mod, "Radial Align", text="Face Outward")
-        elif cfg.mode == "SPLINE":
-            dist.label(text="Spline Distribution", icon="CURVE_BEZCURVE")
-            draw_input(dist, mod, "Spline Object", text="Curve")
-            if get_input(mod, "Spline Object") is None:
-                dist.label(text="Pick a Curve object.", icon="ERROR")
-            dist.row().prop(cfg, "spline_count_mode", expand=True)
-            if cfg.spline_count_mode == "COUNT":
-                draw_input(dist, mod, "Spline Count", text="Count")
-            else:
-                draw_input(dist, mod, "Spline Step", text="Step")
-            col = dist.column(align=True)
-            draw_input(col, mod, "Spline Start", text="Start")
-            draw_input(col, mod, "Spline End", text="End")
-            draw_input(col, mod, "Spline Offset", text="Offset")
-            row = dist.row(align=True)
-            draw_input(row, mod, "Spline Loop", text="Loop")
-            draw_input(row, mod, "Spline Align", text="Align")
-            draw_input(dist, mod, "Spline Bank", text="Banking")
-        elif cfg.mode == "SURFACE":
-            dist.label(text="Surface Distribution", icon="MESH_ICOSPHERE")
-            draw_input(dist, mod, "Surface Object", text="Surface")
-            if get_input(mod, "Surface Object") is None:
-                dist.label(text="Pick a Mesh object.", icon="ERROR")
-            dist.row().prop(cfg, "surface_mode", expand=True)
-            if cfg.surface_mode == "FACES":
-                draw_input(dist, mod, "Surface Count", text="Count")
-                draw_input(dist, mod, "Surface Seed", text="Seed")
-            draw_input(dist, mod, "Surface Align", text="Align to Normals")
-        elif cfg.mode == "HONEYCOMB":
-            dist.label(text="Honeycomb Distribution", icon="MESH_CIRCLE")
-            col = dist.column(align=True)
-            draw_input(col, mod, "Honey Count X", text="Count X")
-            draw_input(col, mod, "Honey Count Y", text="Rows")
-            draw_input(dist, mod, "Honey Spacing", text="Spacing")
-            draw_input(dist, mod, "Honey Center", text="Center")
-        elif cfg.mode == "MIRROR":
-            dist.label(text="Mirror", icon="MOD_MIRROR")
-            row = dist.row(align=True)
-            draw_input(row, mod, "Mirror X", text="X", toggle=True)
-            draw_input(row, mod, "Mirror Y", text="Y", toggle=True)
-            draw_input(row, mod, "Mirror Z", text="Z", toggle=True)
-            draw_input(dist.row(), mod, "Mirror Offset", text="Offset")
-            dist.label(text="Offset places the first copy.")
-        elif cfg.mode == "TEXT":
-            dist.label(text="Text (one clone per letter)", icon="FONT_DATA")
-            draw_input(dist, mod, "Text String", text="")
-            col = dist.column(align=True)
-            draw_input(col, mod, "Text Size", text="Size")
-            draw_input(col, mod, "Text Spacing", text="Spacing")
-            draw_input(col, mod, "Text Depth", text="Depth")
-            draw_input(dist, mod, "Text Center", text="Center")
-
-        row = layout.row(align=True)
+    body = fold(layout, "effectors", "Effectors", "FORCE_TURBULENCE", closed=False)
+    if body:
+        stack.draw_stack(body, cloner, mod, DRAWERS)
+    body = fold(layout, "fields", "Fields", "SPHERE", closed=False)
+    if body:
+        _draw_fields(body, cloner, mod, fold)
+    body = fold(layout, "clone_more", "More", "OPTIONS")
+    if body:
+        draw_input(body, formula.realize_modifier(cloner), "Realize Instances", text="Realize")
+        if cfg.mode not in {"COLLECTION", "TEXT", "MIRROR", "STACK", "SPLIT"}:
+            draw_input(body, mod, "Follow Source", text="Follow the Source's Place")
+        row = body.row(align=True)
         row.operator("procedural_cloner.rebuild_node_tree", text="Rebuild", icon="FILE_REFRESH")
         row.operator("procedural_cloner.convert_to_objects", text="Apply to Mesh", icon="CHECKMARK")
 
 
-class CLONER_PT_Falloff(_ClonerSubPanel, Panel):
-    bl_label = "Falloff"
-    bl_idname = "CLONER_PT_Falloff"
+def _draw_source(box, cfg, mod):
+    row = box.row(align=True)
+    draw_input(row, mod, "Source Object", text="Source")
+    row.prop(cfg, "hide_source", text="", icon="HIDE_ON" if cfg.hide_source else "HIDE_OFF")
+    if get_input(mod, "Source Object") is None:
+        box.label(text="Pick a Source object to clone.", icon="ERROR")
 
-    def draw(self, context):
-        layout = self.layout
-        cloner, mod = _cloner_and_mod(context)
-        cfg = cloner.procedural_cloner
 
-        layout.row().prop(cfg, "falloff_shape", expand=True)
-
-        row = layout.row(align=True)
-        draw_input(row, mod, "Effector Object", text="Gizmo")
-        row.operator("procedural_cloner.add_falloff_gizmo", text="", icon="EMPTY_AXIS")
-        has_gizmo = get_input(mod, "Effector Object") is not None
-        if not has_gizmo and cfg.falloff_shape != "NOISE":
-            layout.label(text="Add a gizmo to activate the falloff.", icon="INFO")
-
-        col = layout.column(align=True)
-        if cfg.falloff_shape == "NOISE":
-            draw_input(col, mod, "Noise Scale", text="Scale")
-            draw_input(col, mod, "Noise Speed", text="Speed")
-            draw_input(col, mod, "Noise Contrast", text="Contrast")
-            draw_input(col, mod, "Noise Seed", text="Seed")
+def _draw_layout(layout, cfg, mod, mode):
+    dist = layout
+    if mode == "STACK":
+        packing.draw_stack(dist, cfg, mod)
+    elif mode == "SPLIT":
+        packing.draw_split(dist, mod)
+    elif mode == "VOLUME":
+        distribution.draw_volume(dist, mod)
+    elif mode == "LINEAR":
+        draw_input(dist, mod, "Linear Count", text="Count")
+        draw_input(dist.row(), mod, "Linear Offset", text="Step")
+        draw_input(dist.row(), mod, "Linear Step Rotation", text="Turn")
+    elif mode == "GRID":
+        col = dist.column(align=True)
+        draw_input(col, mod, "Grid Count X", text="Count X")
+        draw_input(col, mod, "Grid Count Y", text="Y")
+        draw_input(col, mod, "Grid Count Z", text="Z")
+        draw_input(dist.row(), mod, "Grid Spacing", text="Spacing")
+        draw_input(dist, mod, "Grid Center", text="Center Grid")
+    elif mode == "RADIAL":
+        draw_input(dist, mod, "Radial Count", text="Count")
+        draw_input(dist, mod, "Radial Radius", text="Radius")
+        draw_input(dist, mod, "Radial Align", text="Face Outward")
+    elif mode == "SPLINE":
+        draw_input(dist, mod, "Spline Object", text="Curve")
+        if get_input(mod, "Spline Object") is None:
+            dist.label(text="Pick a Curve object.", icon="ERROR")
+        dist.row().prop(cfg, "spline_count_mode", expand=True)
+        if cfg.spline_count_mode == "COUNT":
+            draw_input(dist, mod, "Spline Count", text="Count")
         else:
-            draw_input(col, mod, "Falloff Radius", text="Radius" if cfg.falloff_shape == "SPHERE" else "Distance")
-            draw_input(col, mod, "Falloff Softness", text="Softness")
-        draw_input(layout, mod, "Falloff Invert", text="Invert")
-        stack.draw_layers(layout, cloner, mod)
+            draw_input(dist, mod, "Spline Step", text="Step")
+        col = dist.column(align=True)
+        draw_input(col, mod, "Spline Start", text="Start")
+        draw_input(col, mod, "Spline End", text="End")
+        draw_input(col, mod, "Spline Offset", text="Offset")
+        row = dist.row(align=True)
+        draw_input(row, mod, "Spline Loop", text="Loop")
+        draw_input(row, mod, "Spline Align", text="Align")
+        draw_input(dist, mod, "Spline Bank", text="Banking")
+    elif mode == "SURFACE":
+        draw_input(dist, mod, "Surface Object", text="Surface")
+        if get_input(mod, "Surface Object") is None:
+            dist.label(text="Pick a Mesh object.", icon="ERROR")
+        dist.row().prop(cfg, "surface_mode", expand=True)
+        if cfg.surface_mode == "FACES":
+            draw_input(dist, mod, "Surface Count", text="Count")
+            draw_input(dist, mod, "Surface Seed", text="Seed")
+        draw_input(dist, mod, "Surface Align", text="Align to Normals")
+    elif mode == "HONEYCOMB":
+        col = dist.column(align=True)
+        draw_input(col, mod, "Honey Count X", text="Count X")
+        draw_input(col, mod, "Honey Count Y", text="Rows")
+        draw_input(dist.row(), mod, "Honey Spacing", text="Spacing")
+        draw_input(dist, mod, "Honey Center", text="Center")
+    elif mode == "MIRROR":
+        row = dist.row(align=True)
+        draw_input(row, mod, "Mirror X", text="X", toggle=True)
+        draw_input(row, mod, "Mirror Y", text="Y", toggle=True)
+        draw_input(row, mod, "Mirror Z", text="Z", toggle=True)
+        draw_input(dist.row(), mod, "Mirror Offset", text="Offset")
+        dist.label(text="Offset places the first copy.")
+    elif mode == "TEXT":
+        draw_input(dist, mod, "Text String", text="")
+        col = dist.column(align=True)
+        draw_input(col, mod, "Text Size", text="Size")
+        draw_input(col, mod, "Text Spacing", text="Spacing")
+        draw_input(col, mod, "Text Depth", text="Depth")
+        draw_input(dist, mod, "Text Center", text="Center")
 
-        box = layout.box()
-        row = box.row()
-        draw_input(row, mod, "Delay Enable", text="Delay (Inertia)")
-        if get_input(mod, "Delay Enable"):
-            col = box.column(align=True)
-            draw_input(col, mod, "Delay Strength", text="Strength")
-            draw_input(col, mod, "Delay Spring", text="Spring")
-            box.label(text="Play from the start frame to simulate.", icon="PLAY")
+
+def _draw_fields(layout, cloner, mod, fold):
+    fields.draw(layout, cloner, mod)
+    if not fields.shown(cloner, mod):
+        return
+    body = fold(layout, "fields_more", "Layers & Delay", "OPTIONS")
+    if not body:
+        return
+    stack.draw_layers(body, cloner, mod)
+    box = body.box()
+    draw_input(box, mod, "Delay Enable", text="Delay (Inertia)")
+    if get_input(mod, "Delay Enable"):
+        col = box.column(align=True)
+        draw_input(col, mod, "Delay Strength", text="Strength")
+        draw_input(col, mod, "Delay Spring", text="Spring")
+        box.label(text="Play from the start frame", icon="PLAY")
 
 
 def _amounts(layout, mod, prefix, scale_name, falloff=True):
     # Each vector in its own row, so X/Y/Z sit side by side in any container.
     if falloff:
-        draw_input(layout, mod, prefix + " Use Falloff", text="Mask by Falloff")
+        draw_input(layout, mod, prefix + " Use Falloff", text="Use Fields")
     draw_input(layout.row(), mod, prefix + " Position", text="Position")
     draw_input(layout.row(), mod, prefix + " Rotation", text="Rotation")
     draw_input(layout.row(), mod, scale_name, text="Scale")
@@ -2088,7 +2184,7 @@ def _draw_step(layout, cloner, mod):
 def _draw_random(layout, cloner, mod):
     row = layout.row(align=True)
     draw_input(row, mod, "Random Seed", text="Seed")
-    draw_input(row, mod, "Random Use Falloff", text="Use Falloff", toggle=True)
+    draw_input(row, mod, "Random Use Falloff", text="Use Fields", toggle=True)
     draw_input(layout.row(), mod, "Random Position", text="Position")
     draw_input(layout.row(), mod, "Random Rotation", text="Rotation")
     draw_input(layout.row(), mod, "Random Scale", text="Scale")
@@ -2129,7 +2225,6 @@ def _draw_formula(layout, cloner, mod):
     cfg = cloner.procedural_cloner
     fmod = formula.get_modifier(cloner)
     if fmod is None:
-        layout.operator("procedural_cloner.toggle_formula", text="Add Formula Effector", icon="ADD")
         return
     layout.prop(cfg, "formula", text="")
     if cfg.formula_error:
@@ -2137,14 +2232,13 @@ def _draw_formula(layout, cloner, mod):
     col = layout.column(align=True)
     col.scale_y = 0.8
     col.label(text="i index 0-1 · n number · count")
-    col.label(text="t seconds · f frame · w falloff")
+    col.label(text="t seconds · f frame · w fields")
     col.label(text="x y z position · r random")
     draw_input(layout, fmod, "Formula Strength", text="Strength")
-    draw_input(layout, fmod, "Formula Use Falloff", text="Mask by Falloff")
+    draw_input(layout, fmod, "Formula Use Falloff", text="Use Fields")
     draw_input(layout.row(), fmod, "Formula Position", text="Position")
     draw_input(layout.row(), fmod, "Formula Rotation", text="Rotation")
     draw_input(layout.row(), fmod, "Formula Scale", text="Scale")
-    layout.operator("procedural_cloner.toggle_formula", text="Remove Formula", icon="X")
 
 
 def _draw_volume(layout, cloner, mod):
@@ -2166,14 +2260,14 @@ def _draw_path(layout, cloner, mod):
     draw_input(col, mod, "Path Offset", text="Offset")
     row = layout.row(align=True)
     draw_input(row, mod, "Path Align", text="Align")
-    draw_input(row, mod, "Path Use Falloff", text="Mask by Falloff")
+    draw_input(row, mod, "Path Use Falloff", text="Use Fields")
 
 
 def _draw_target(layout, cloner, mod):
     draw_input(layout, mod, "Target Object", text="Target")
     layout.row().prop(cloner.procedural_cloner, "target_axis", expand=True)
     draw_input(layout, mod, "Target Strength", text="Strength")
-    draw_input(layout, mod, "Target Use Falloff", text="Mask by Falloff")
+    draw_input(layout, mod, "Target Use Falloff", text="Use Fields")
 
 
 def _draw_push(layout, cloner, mod):
@@ -2181,65 +2275,37 @@ def _draw_push(layout, cloner, mod):
     draw_input(col, mod, "Push Radius", text="Radius")
     draw_input(col, mod, "Push Iterations", text="Iterations")
     draw_input(col, mod, "Push Strength", text="Strength")
-    draw_input(layout, mod, "Push Use Falloff", text="Mask by Falloff")
+    draw_input(layout, mod, "Push Use Falloff", text="Use Fields")
 
 
 def _draw_lag(layout, cloner, mod):
     col = layout.column(align=True)
     draw_input(col, mod, "Lag Strength", text="Strength")
     draw_input(col, mod, "Lag Spring", text="Spring")
-    draw_input(layout, mod, "Lag Use Falloff", text="Mask by Falloff")
+    draw_input(layout, mod, "Lag Use Falloff", text="Use Fields")
     layout.label(text="Play from the start frame.", icon="PLAY")
 
 
 DRAWERS = {
     "falloff": _draw_falloff, "step": _draw_step, "random": _draw_random, "shader": _draw_shader,
-    "sound": _draw_sound, "time": _draw_time, "formula": _draw_formula, "volume": _draw_volume,
+    "sound": _draw_sound, "time": _draw_time, "motion": motion.draw, "formula": _draw_formula, "volume": _draw_volume,
+    "color": appearance.draw_color, "visibility": appearance.draw_visibility,
     "path": _draw_path, "target": _draw_target, "push": _draw_push, "lag": _draw_lag,
 }
-
-
-class CLONER_PT_Effectors(_ClonerSubPanel, Panel):
-    bl_label = "Effectors"
-    bl_idname = "CLONER_PT_Effectors"
-
-    def draw(self, context):
-        cloner, mod = _cloner_and_mod(context)
-        stack.draw_stack(self.layout, cloner, mod, DRAWERS)
-
-
-class CLONER_PT_Shading(_ClonerSubPanel, Panel):
-    bl_label = "Shading Attributes"
-    bl_idname = "CLONER_PT_Shading"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        layout = self.layout
-        col = layout.column(align=True)
-        col.label(text=f"{ATTR_WEIGHT}: falloff weight 0-1")
-        col.label(text=f"{ATTR_INDEX}: clone index 0-1")
-        col.label(text="Attribute node, type Instancer", icon="NODE_MATERIAL")
-        row = layout.row(align=True)
-        row.operator("procedural_cloner.add_weight_material", text="Weight Material").attribute = ATTR_WEIGHT
-        row.operator("procedural_cloner.add_weight_material", text="Index Material").attribute = ATTR_INDEX
 
 
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
 
-CLASSES = stack.CLASSES + (
+CLASSES = stack.CLASSES + fields.CLASSES + (
     CLONER_PG_ObjectSettings,
     CLONER_OT_CreateCloner,
-    CLONER_OT_AddFalloffGizmo,
+    CLONER_OT_UseSelected,
+    morph.CLONER_OT_MorphKeys,
     CLONER_OT_RebuildNodeTree,
     CLONER_OT_ConvertToObjects,
-    CLONER_OT_AddWeightMaterial,
     CLONER_OT_BakeSound,
-    CLONER_PT_MainPanel,
-    CLONER_PT_Falloff,
-    CLONER_PT_Effectors,
-    CLONER_PT_Shading,
 )
 
 
