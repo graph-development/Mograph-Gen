@@ -74,15 +74,12 @@ PEACH = (0.98, 0.78, 0.68)
 # -- Starters -----------------------------------------------------------------
 
 def starter_cloner(context):
-    create = _op("procedural_cloner", "create_cloner")
-    if create is None:
-        return "Turn on Cloner in Preferences first"
     from .modules import procedural_cloner as pc
 
     bpy.ops.mesh.primitive_cube_add(size=0.6, location=(0, 0, 0))
     src = context.active_object
     src.data.materials.append(_material("Clone Orange", ORANGE))
-    create()
+    bpy.ops.procedural_cloner.create_cloner()
     cloner = context.active_object
     cloner.procedural_cloner.mode = "GRID"
     mod = pc.get_cloner_modifier(cloner)
@@ -105,14 +102,11 @@ def starter_cloner(context):
 
 
 def starter_fracture(context):
-    shatter = _op("procedural_fracture", "shatter_mesh")
-    if shatter is None:
-        return "Turn on Fracture in Preferences first"
     bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3, radius=1.5)
     ball = context.active_object
     ball.data.materials.append(_material("Shell", PEACH))
     ball.procedural_fracture.piece_count = 40
-    shatter()
+    bpy.ops.procedural_fracture.shatter_mesh()
     frac = context.active_object
     _op("procedural_fracture", "add_falloff_gizmo")()
     gizmo = context.active_object
@@ -128,8 +122,6 @@ def starter_fracture(context):
 def starter_product(context):
     rig = _op("motion_camera_rig", "create_rig")
     light = _op("studio_light_rig", "spawn_light")
-    if rig is None or light is None:
-        return "This scene needs the Camera Gen and Light Gen add-ons"
     context.scene.render.engine = "CYCLES"
     bpy.ops.mesh.primitive_plane_add(size=30)
     floor = context.active_object
@@ -160,9 +152,7 @@ def starter_product(context):
 
 
 def starter_takes(context):
-    add = _op("take_system", "add_take")
-    if add is None:
-        return "Turn on Takes in Preferences first"
+    add = bpy.ops.take_system.add_take
     bpy.ops.mesh.primitive_uv_sphere_add(segments=128, ring_count=64, radius=1, location=(0, 0, 1))
     bpy.ops.object.shade_smooth()
     hero = context.active_object
@@ -209,8 +199,6 @@ def _grid(context, color, count=(7, 7), size=0.6):
 
 
 def starter_in_out(context):
-    if _op("mograph_in_out", "apply") is None or _op("procedural_cloner", "create_cloner") is None:
-        return "Turn on Cloner and In and Out in Preferences first"
     cloner = _grid(context, PEACH)
     context.view_layer.update()
     bpy.ops.mograph_in_out.apply(style="POP", when="BOTH")
@@ -224,8 +212,6 @@ def starter_in_out(context):
 
 
 def starter_bend(context):
-    if _op("deformers", "add") is None:
-        return "Turn on Deformers in Preferences first"
     from .modules import procedural_cloner as pc
     bpy.ops.mesh.primitive_cube_add(size=1)
     bar = context.active_object
@@ -246,8 +232,6 @@ def starter_bend(context):
 
 
 def starter_loop(context):
-    if None in (_op("mograph_trails", "add"), _op("mograph_loop", "make")):
-        return "Turn on Trails and Perfect Loop in Preferences first"
     balls = []
     for k, color in enumerate((ORANGE, PEACH)):
         bpy.ops.mesh.primitive_uv_sphere_add(radius=0.35)
@@ -279,6 +263,24 @@ STARTERS = (
 )
 
 
+# What a starter works with, and what to say when it is switched off.
+NEEDS = {
+    "CLONER": ("Turn on Cloner in Preferences first", ("procedural_cloner", "create_cloner")),
+    "IN_OUT": ("Turn on Cloner and In and Out in Preferences first", ("mograph_in_out", "apply"), ("procedural_cloner", "create_cloner")),
+    "BEND": ("Turn on Deformers in Preferences first", ("deformers", "add")),
+    "LOOP": ("Turn on Trails and Perfect Loop in Preferences first", ("mograph_trails", "add"), ("mograph_loop", "make")),
+    "FRACTURE": ("Turn on Fracture in Preferences first", ("procedural_fracture", "shatter_mesh")),
+    "PRODUCT": ("This scene needs the Camera Gen and Light Gen add-ons", ("motion_camera_rig", "create_rig"), ("studio_light_rig", "spawn_light")),
+    "TAKES": ("Turn on Takes in Preferences first", ("take_system", "add_take")),
+}
+
+
+def _missing(key):
+    """Why this starter cannot be built now, or nothing."""
+    message, *tools = NEEDS[key]
+    return message if any(_op(*tool) is None for tool in tools) else ""
+
+
 class MOTIONFORGE_OT_StarterScene(Operator):
     bl_idname = "motion_forge.starter_scene"
     bl_label = "Starter Scene"
@@ -296,6 +298,10 @@ class MOTIONFORGE_OT_StarterScene(Operator):
 
     def execute(self, context):
         key, label, _desc, _icon, build = next(s for s in STARTERS if s[0] == self.starter)
+        missing = _missing(key)
+        if missing:
+            self.report({"WARNING"}, missing)
+            return {"CANCELLED"}
         scene = bpy.data.scenes.new(f"Starter - {label}")
         scene.frame_start, scene.frame_end = 1, 120
         scene.world = bpy.data.worlds.new(f"{label} World")
@@ -318,7 +324,7 @@ class MOTIONFORGE_MT_Starters(Menu):
     def draw(self, _context):
         layout = self.layout
         for key, label, _desc, icon, _fn in STARTERS:
-            if key == "PRODUCT" and None in (_op("motion_camera_rig", "create_rig"), _op("studio_light_rig", "spawn_light")):
+            if key == "PRODUCT" and _missing(key):
                 continue  # needs the rig from Camera Gen and the lights from Light Gen
             layout.operator("motion_forge.starter_scene", text=label, icon=icon).starter = key
 

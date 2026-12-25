@@ -93,6 +93,15 @@ def shapes_tree(obj, create=False):
     return nt
 
 
+def own_shapes(obj):
+    """A duplicated cloner still shares the Curve and the Color Ramp of the first one. Give it its own."""
+    cfg = obj.procedural_cloner
+    nt = cfg.shapes
+    if nt is not None and (nt.library is not None or nt.users - nt.use_fake_user > 1):
+        cfg.shapes = nt.copy()
+        cfg.shapes.name = f"Cloner Shapes ({obj.name})"
+
+
 def sample_shapes(nt):
     """17 samples of the curve and of the ramp's brightness."""
     curve, ramp = nt.nodes.get("Curve"), nt.nodes.get("Ramp")
@@ -149,6 +158,7 @@ def request_sync(obj):
         _pending.discard(name)
         ob = bpy.data.objects.get(name)
         if ob is not None:
+            own_shapes(ob)
             sync_shapes(ob)
         return None
     bpy.app.timers.register(run, first_interval=0.05)
@@ -313,15 +323,17 @@ def _active(context):
     return _find_active_cloner(context)
 
 
-def use_fields(obj, mod, keys=None):
-    """Effectors that can be limited by the fields listen to them."""
+def use_fields(obj, mod, keys=None, on=True):
+    """Effectors that can be limited by the fields listen to them. on=False: the last field is gone, so all of them stop
+    listening, or they would not do anything any more."""
     from . import _ident, set_input
-    keys = shown(obj, mod) if keys is None else keys
+    if keys is None:
+        keys = shown(obj, mod) if on else EFFECTOR_KEYS
     for key in keys:
         owner, name = _switch(obj, mod, key)
         name = (name or "").replace(" Enable", " Use Falloff")
         if owner is not None and _ident(owner.node_group, name):
-            set_input(owner, name, True)
+            set_input(owner, name, on)
     if not keys:
         set_input(mod, "Effector Enable", True)             # no effector yet: the simplest one, so that you see something
 

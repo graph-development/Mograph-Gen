@@ -12,7 +12,7 @@ import bpy
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, PropertyGroup
 
-from .. import keys
+from .. import keys, later
 from ..procedural_cloner import _ident, get_input, set_input
 from ..procedural_cloner.motion import WIGGLE_BEATS
 from ..trails import cloner_of
@@ -50,6 +50,7 @@ class MOGRAPH_PG_LoopObject(PropertyGroup):
 
 class MOGRAPH_PG_Loop(PropertyGroup):
     active: BoolProperty(options={"HIDDEN"})
+    waiting: BoolProperty(options={"HIDDEN"})              # a slider is moving: make the loop again when it rests
     whole: BoolProperty(options={"HIDDEN"})
     start: IntProperty(options={"HIDDEN"})
     end: IntProperty(options={"HIDDEN"})
@@ -59,7 +60,7 @@ class MOGRAPH_PG_Loop(PropertyGroup):
     values: CollectionProperty(type=MOGRAPH_PG_LoopValue)
     objects: CollectionProperty(type=MOGRAPH_PG_LoopObject)
     style: EnumProperty(name="Style", items=STYLES, options=set(), update=lambda self, context: _again(context))
-    back: IntProperty(name="Return Over", default=0, min=0, soft_max=250, options=set(), update=lambda self, context: _again(context),
+    back: IntProperty(name="Return Over", default=0, min=0, soft_max=250, options=set(), update=lambda self, context: _again(context, slider=True),
                       description="Frames the way back to the start takes. 0 uses a quarter of the animation")
 
 
@@ -280,9 +281,9 @@ def _round_speeds(loop, scene, objs):
         if mod and get_input(mod, "Motion Enable") and not _animated(obj, mod, "Motion Speed"):
             speed = get_input(mod, "Motion Speed")
             if obj.procedural_cloner.motion_type == "TURN":
-                angle = max((abs(a) for a in get_input(mod, "Motion Turn")), default=0) / TURN
-                if angle > 1e-6 and abs(speed) > 1e-6:
-                    change(obj, mod, "Motion Speed", whole(speed * angle * seconds) / angle / seconds, 1)
+                span = speed * seconds
+                if abs(span) > 1e-6 and not _animated(obj, mod, "Motion Turn"):
+                    change(obj, mod, "Motion Turn", [whole(a * span / TURN) * TURN / span for a in get_input(mod, "Motion Turn")], 3)
             else:
                 beats = WIGGLE_BEATS if obj.procedural_cloner.motion_type == "WIGGLE" else 1
                 change(obj, mod, "Motion Speed", whole(speed * seconds / beats) * beats / seconds, 1)
@@ -360,6 +361,7 @@ def make(context, objs, whole, check=True):
 def remove(context, follow=True):
     from .. import auto_motion, trails
     loop = context.scene.mograph_loop
+    loop.waiting = False
     if not loop.active:
         return 0
     kept = 0
@@ -464,7 +466,7 @@ def paused(objs):
     """Tools that write keyframes work on the originals. The loop is made again afterwards."""
     context = bpy.context
     loop = getattr(context.scene, "mograph_loop", None)
-    if loop is None or not loop.active:
+    if loop is None or not (loop.active or loop.waiting):
         yield
         return
     whole = loop.whole
@@ -476,13 +478,26 @@ def paused(objs):
     try:
         yield
     finally:
-        make(context, chosen, whole)
+        if later.waits():
+            loop.waiting = True
+            later.soon()
+        else:
+            make(context, chosen, whole)
 
 
-def _again(context):
+def _again(context, slider=False):
     loop = context.scene.mograph_loop
-    if loop.active:
+    if slider and loop.active and not bpy.app.background:
+        loop.waiting = True
+        later.soon()
+    elif loop.active or loop.waiting:
         make(context, [o.obj for o in loop.objects if o.obj], loop.whole)
+
+
+def finish(context):
+    """The slider rests now."""
+    if context.scene.mograph_loop.waiting:
+        _again(context)
 
 
 # ---------------------------------------------------------------- buttons and panel
@@ -527,7 +542,7 @@ class MOGRAPH_OT_LoopRemove(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == "OBJECT" and context.scene.mograph_loop.active
+        return context.mode == "OBJECT" and (context.scene.mograph_loop.active or context.scene.mograph_loop.waiting)
 
     def execute(self, context):
         kept = remove(context)
@@ -539,6 +554,10 @@ class MOGRAPH_OT_LoopRemove(Operator):
 def draw(layout, context, fold):
     scene, loop = context.scene, context.scene.mograph_loop
     layout.row(align=True).prop(loop, "style", expand=True)
+    if loop.waiting and not loop.active:
+        layout.label(text="Making the loop again", icon="SORTTIME")
+        layout.operator("mograph_loop.remove", text="Remove", icon="X")
+        return
     if not loop.active:
         col = layout.column(align=True)
         col.scale_y = 1.2

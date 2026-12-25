@@ -418,7 +418,7 @@ def _to_json(value):
     if isinstance(value, bpy.types.ID):
         return value.name
     try:
-        return [float(v) for v in value]
+        return [v if isinstance(v, (bool, int)) else float(v) for v in value]
     except TypeError:
         return str(value)
 
@@ -478,13 +478,32 @@ def read_rna(ident, path):
     return _to_json(value)
 
 
+def _like(current, value):
+    """A stored list as the kind of numbers this property holds. (Older versions stored yes/no as 1.0 and 0.0.)"""
+    value = value[:len(current)]
+    if len(current) and isinstance(current[0], (bool, int)):
+        kind = type(current[0])
+        value = [kind(v) for v in value]
+    return value
+
+
 def write_rna(ident, path, value) -> bool:
+    if not _write_rna(ident, path, value):
+        return False
+    getattr(bpy.data, ident[0])[ident[1]].update_tag()              # Blender does not notice the inputs of node tools by itself
+    return True
+
+
+def _write_rna(ident, path, value):
     try:
         owner, last, is_key = _rna_owner(ident, path)
     except KeyError:
         return False
     try:
         if is_key:
+            current = owner.get(last) if hasattr(owner, "get") else None
+            if isinstance(value, list) and hasattr(current, "__len__") and not isinstance(current, str):
+                value = _like(current, value)
             owner[last] = value
             return True
         prop = owner.bl_rna.properties.get(last)
@@ -493,7 +512,7 @@ def write_rna(ident, path, value) -> bool:
             value = getattr(bpy.data, coll).get(value) if (coll and value) else None
         current = getattr(owner, last)
         if isinstance(value, list) and hasattr(current, "__len__") and not isinstance(current, str):
-            value = value[:len(current)]
+            value = _like(current, value)
         setattr(owner, last, value)
     except (TypeError, ValueError, AttributeError, KeyError, IndexError):
         return False
@@ -917,14 +936,15 @@ def record_changes(scene) -> int:
             remember("obj", obj.name, "hide_render", before[1])
             changes += 1
         if slots != before[2]:
-            for index, (now, was) in enumerate(zip(slots, before[2])):
+            for index, now in enumerate(slots):
+                was = before[2][index] if index < len(before[2]) else None      # a new slot was empty before
                 if now != was:
                     item = _object_entry(take, obj, slot=index)
                     item.override_material = True
                     item.material_slot_index = index
                     item.material = obj.material_slots[index].material
-                    remember("slot", [obj.name, index], "material",
-                             bpy.data.materials[was].name if was in bpy.data.materials else None)
+                    old_mat = bpy.data.materials.get(was) if was else None
+                    remember("slot", [obj.name, index], "material", old_mat.name if old_mat else None)
                     changes += 1
 
     for name, values in new["lights"].items():

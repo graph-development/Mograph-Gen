@@ -20,6 +20,7 @@ import bpy
 from bpy.props import BoolProperty, StringProperty
 
 from . import links, settings, ui
+from .modules import later
 from . import gt_updates  # update-popup
 
 with open(os.path.join(os.path.dirname(__file__), "blender_manifest.toml"), "rb") as _file:
@@ -297,6 +298,7 @@ def register():
     from . import starters
     bpy.utils.register_class(MOTIONFORGE_AP_Preferences)
     settings.register()
+    later.register()
     for cls in _UI_CLASSES + starters.CLASSES:
         bpy.utils.register_class(cls)
 
@@ -331,5 +333,6 @@ def unregister():
     for cls in reversed(_UI_CLASSES + starters.CLASSES):
         if cls.is_registered:
             bpy.utils.unregister_class(cls)
+    later.unregister()
     settings.unregister()
     bpy.utils.unregister_class(MOTIONFORGE_AP_Preferences)

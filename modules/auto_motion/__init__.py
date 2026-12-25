@@ -14,7 +14,7 @@ import bpy
 from bpy.props import EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, StringProperty
 from bpy.types import Operator, PropertyGroup
 
-from .. import keys
+from .. import keys, later
 from ..in_out import is_cloner
 from ..procedural_cloner.motion import WAVES, WIGGLE_BEATS
 
@@ -27,6 +27,7 @@ KINDS = (
 )
 SPEED = {"WIGGLE": 0.5, "SWING": 0.5, "PULSE": 1.0, "TURN": 0.25}
 CHANNELS = ("delta_location", "delta_rotation_euler", "delta_scale")
+WITHOUT_ANGLES = {"QUATERNION", "AXIS_ANGLE"}
 SHARED = ("kind", "speed", "move", "turn", "size", "spin", "offset", "seed")
 _busy = False
 
@@ -66,10 +67,10 @@ def _curve(obj, path, index):
     return found
 
 
-def _limit(obj, mod, path):
+def _limit(obj, mod, path, hides):
     """An object that is still hidden by In and Out has no size, and must not get one from a Pulse."""
     s = getattr(obj, "mograph_in_out", None)
-    if path != "delta_scale" or s is None or not s.group or not (s.use_in or s.use_out):
+    if path != "delta_scale" or not hides or s is None or not s.group or not (s.use_in or s.use_out):
         return
     from ..in_out import times
     a, b, c, d = times(obj)
@@ -89,7 +90,7 @@ def _wave(obj, path, index, base, waves, beat, start):
         mod.amplitude, mod.phase_multiplier = size, math.tau * rate * beat
         mod.phase_offset = math.tau * (phase - rate * beat * start)
         mod.value_offset = base if free and not i else 0.0
-        _limit(obj, mod, path)
+        _limit(obj, mod, path, hides=len(fc.keyframe_points) > 0)
     fc.update()
 
 
@@ -104,6 +105,7 @@ def _spin(obj, index, base, per_frame, start):
 
 def _strip(obj):
     """Take our waves off and put the object back where it was."""
+    keys.own(obj)
     s, found = obj.mograph_motion, keys.curves(obj)
     for fc in list(found):
         mine = _ours(fc)
@@ -130,11 +132,15 @@ def _write(obj, number, count):
     beat = s.loop_speed or s.speed
     beat /= scene.render.fps / scene.render.fps_base
     start = scene.frame_start
+    turns = [angle * beat for angle in s.spin]             # per frame
+    if s.loop_speed:                                       # in a Perfect Loop every axis makes whole turns of its own
+        length = scene.frame_end - scene.frame_start + 1
+        turns = [whole("TURN", t / math.tau, length) * math.tau for t in turns]
     late = -s.offset * number / count                       # the last one is almost back at the first: a wave without a seam
     if s.kind == "TURN":
         for k in range(3):
             if s.spin[k]:
-                _spin(obj, k, s.base_turn[k], s.spin[k] * beat, start)
+                _spin(obj, k, s.base_turn[k], turns[k], start)
     else:
         rnd = random.Random(f"{s.seed} {number}")
         jobs = [("delta_location", s.base_location, s.move), ("delta_rotation_euler", s.base_turn, s.turn)]
@@ -223,6 +229,26 @@ def whole(kind, speed, seconds, angle=math.tau):
 
 # ---------------------------------------------------------------- settings
 
+def _turns(s):
+    return s.kind == "TURN" and any(s.spin) or s.kind in {"WIGGLE", "SWING"} and any(s.turn)
+
+
+def _turn_keys(obj):
+    """Rotation keyframes that would not work any more with another rotation mode."""
+    return any("rotation" in fc.data_path and not (fc.data_path == "delta_rotation_euler" and only_ours(fc)) for fc in keys.curves(obj))
+
+
+def _use_angles(obj):
+    """Turning adds angles, and Blender only looks at them when the object does not rotate with quaternions."""
+    if _turn_keys(obj):
+        return False
+    more = obj.delta_rotation_quaternion.to_euler() if obj.rotation_mode == "QUATERNION" else None
+    obj.rotation_mode = "XYZ"
+    if more is not None:
+        obj.delta_rotation_euler = more
+    return True
+
+
 def _changed(self, _context):
     global _busy
     if _busy or not self.group:
@@ -236,7 +262,10 @@ def _changed(self, _context):
                 for name in SHARED:
                     setattr(other, name, getattr(self, name))
             other.loop_speed = 0.0
-        build(objs)
+            if _turns(self) and obj.rotation_mode in WITHOUT_ANGLES and _use_angles(obj):
+                other.base_turn = obj.delta_rotation_euler
+        with later.slider():
+            build(objs)
     finally:
         _busy = False
 
@@ -305,11 +334,9 @@ class MOGRAPH_OT_MotionApply(Operator):
         done = sum(_on_clones(context, o, self.kind) for o in chosen if is_cloner(o))
         ready = []
         for obj in singles:
-            if self.kind in {"WIGGLE", "TURN"} and obj.rotation_mode in {"QUATERNION", "AXIS_ANGLE"}:
-                if any("rotation" in fc.data_path for fc in keys.curves(obj)):
-                    self.report({"WARNING"}, f"{obj.name} has quaternion keyframes. Parent it to an empty and move the empty")
-                    continue
-                obj.rotation_mode = "XYZ"
+            if self.kind in {"WIGGLE", "TURN"} and obj.rotation_mode in WITHOUT_ANGLES and not _use_angles(obj):
+                self.report({"WARNING"}, f"{obj.name} has quaternion keyframes. Parent it to an empty and move the empty")
+                continue
             if any(d.data_path in CHANNELS for d in (obj.animation_data.drivers if obj.animation_data else ())):
                 self.report({"WARNING"}, f"{obj.name} has drivers on its delta values, so it was left alone")
                 continue
@@ -397,11 +424,13 @@ def draw(layout, context, _fold):
     else:
         box.row().prop(s, "move")
         box.row().prop(s, "turn")
+    if obj.rotation_mode in WITHOUT_ANGLES and _turns(s):
+        box.label(text="It cannot turn: it has quaternion keyframes", icon="ERROR")
     if s.kind == "WIGGLE":
         box.prop(s, "seed")
     elif count > 1 and s.kind != "TURN":
         box.prop(s, "offset")
-    if s.loop_speed and abs(s.loop_speed - s.speed) > 1e-4:
+    if s.loop_speed and s.kind != "TURN" and abs(s.loop_speed - s.speed) > 1e-4:
         layout.label(text=f"Perfect Loop uses speed {s.loop_speed:.2f}", icon="INFO")
 
 

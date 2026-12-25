@@ -3,7 +3,10 @@
 
 import math
 import bpy
+from .. import keys
 from ..procedural_cloner import _Builder, _active_input, _active_output
+
+REALIZE_VERSION = 2
 
 
 def _interface(tree, kind):
@@ -166,9 +169,37 @@ def _subdivide(b, geo, inputs):
     return b.switch("GEOMETRY", b.compare("FLOAT", "GREATER_THAN", level, 0.5, (2000, -300)), geo, done, (2600, 300))
 
 
+def _realize(b, geo):
+    """Make one mesh of the clones. Every point keeps the number of its clone, and how that clone stood before the
+    deformers: In and Out, trails, Perfect Loop and After Effects find the clones again with it (keys.clones_of)."""
+    known = b.node("GeometryNodeInputNamedAttribute", (-1900, 0), data_type="INT")
+    known.inputs["Name"].default_value = "id"
+    number = b.switch("INT", known.outputs["Exists"], b.index((-1900, -200)), _active_output(known, "Attribute"), (-1700, 0))
+    geo = b.store(geo, keys.NUMBER, "INT", "INSTANCE", number, (-1500, 300))
+    geo = b.store(geo, keys.TURN, "QUATERNION", "INSTANCE", b.node("GeometryNodeInputInstanceRotation", (-1500, 0)).outputs[0], (-1300, 300))
+    geo = b.store(geo, keys.SIZE, "FLOAT_VECTOR", "INSTANCE", b.node("GeometryNodeInputInstanceScale", (-1300, 0)).outputs[0], (-1100, 300))
+    geo = b.store(geo, keys.OFFSET, "FLOAT_VECTOR", "INSTANCE", b.position((-1100, 0)), (-900, 300))
+    real = b.node("GeometryNodeRealizeInstances", (-700, 300))
+    b.feed(real.inputs["Geometry"], geo)
+    away = b.vmath("SUBTRACT", b.position((-700, 0)), b.read(keys.OFFSET, "FLOAT_VECTOR", (-700, -150)), (-500, 0))
+    return b.store(real.outputs["Geometry"], keys.OFFSET, "FLOAT_VECTOR", "POINT", away, (-300, 300))
+
+
+def _is_old(tree):
+    return tree.get("mf_deformer") == "REALIZE" and tree.get("mf_deformer_version") != REALIZE_VERSION
+
+
+def upgrade():
+    """Trees of an older version are built again in place: the modifiers that use them stay as they are."""
+    for tree in bpy.data.node_groups:
+        if _is_old(tree) and not tree.library:
+            tree.nodes.clear()
+            _fill(tree, "REALIZE")
+
+
 def group(kind):
     for tree in bpy.data.node_groups:
-        if tree.get("mf_deformer") == kind and not tree.library:
+        if tree.get("mf_deformer") == kind and not tree.library and not _is_old(tree):
             return tree
     tree = bpy.data.node_groups.new(NAMES.get(kind, "MF " + kind.title()), "GeometryNodeTree")
     try:
@@ -178,21 +209,24 @@ def group(kind):
             _subdivide_interface(tree)
         elif kind != "REALIZE":
             _interface(tree, kind)
-        b = _Builder(tree)
-        inputs = b.node("NodeGroupInput", (-1000, 300)).outputs
-        geo = inputs["Geometry"]
-        if kind == "REALIZE":
-            real = b.node("GeometryNodeRealizeInstances", (-800, 300))
-            b.feed(real.inputs["Geometry"], geo)
-            result = real.outputs["Geometry"]
-        elif kind == "SUBDIVIDE":
-            result = _subdivide(b, geo, inputs)
-        else:
-            result = (_wave if kind == "WAVE" else _bend)(b, geo, inputs)
-        out = b.node("NodeGroupOutput", (-600 if kind == "REALIZE" else 2800 if kind == "SUBDIVIDE" else 4200, 300))
-        b.feed(out.inputs["Geometry"], result)
-        tree["mf_deformer"] = kind
+        _fill(tree, kind)
         return tree
     except Exception:
         bpy.data.node_groups.remove(tree)
         raise
+
+
+def _fill(tree, kind):
+    b = _Builder(tree)
+    inputs = b.node("NodeGroupInput", (-2100 if kind == "REALIZE" else -1000, 300)).outputs
+    geo = inputs["Geometry"]
+    if kind == "REALIZE":
+        result = _realize(b, geo)
+        tree["mf_deformer_version"] = REALIZE_VERSION
+    elif kind == "SUBDIVIDE":
+        result = _subdivide(b, geo, inputs)
+    else:
+        result = (_wave if kind == "WAVE" else _bend)(b, geo, inputs)
+    out = b.node("NodeGroupOutput", (-100 if kind == "REALIZE" else 2800 if kind == "SUBDIVIDE" else 4200, 300))
+    b.feed(out.inputs["Geometry"], result)
+    tree["mf_deformer"] = kind

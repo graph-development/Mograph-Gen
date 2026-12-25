@@ -56,8 +56,10 @@ def _solid_distance(b, I, gz, rel, y):
     return b.index_switch("FLOAT", index, [box, cylinder, cone, ring], (2100, y))
 
 
-def _field(b, I, y):
+def _field(b, I):
+    """One field: its strength at every clone, and whether it is there at all."""
     from . import _active_input, _active_output
+    y = 0
     gz = b.object_info(I("Effector Object"), (-600, y))
     gz_scale = b.vmath("DOT_PRODUCT", b.vmath("ABSOLUTE", gz.outputs["Scale"], loc=(-400, y - 300)),
                        (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), (-250, y - 300))
@@ -102,10 +104,11 @@ def _field(b, I, y):
 
 
 def build(b, I):
+    from . import parts
     weight = have = None
     for i, prefix in enumerate(SLOTS):
-        y = -2400 - 3000 * i
-        own, ready = _field(b, lambda name, p=prefix: I(p + name), y)
+        y = -1500 * i
+        own, ready = parts.add(b, lambda name, p=prefix: I(p + name), "Field", _field, (2800, y))
         on = b.boolean("AND", I(SWITCH[i]), ready, (3300, y - 1200))
         if weight is None:
             weight, have = b.switch("FLOAT", on, 0.0, own, (3500, y)), on
@@ -224,6 +227,8 @@ def clear(obj, mod, i, remove=True):
     setattr(cfg, SHAPE_PROPS[i], "SPHERE")
     if i:
         setattr(cfg, BLEND_PROPS[i], "ADD")
+    if not shown(obj, mod):
+        stack.use_fields(obj, mod, on=False)
     if remove and empty is not None and empty.get("mf_field") and not empty.library and owner_of(empty) is None:
         bpy.data.objects.remove(empty, do_unlink=True)
 

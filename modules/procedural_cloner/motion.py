@@ -13,9 +13,10 @@ KINDS = (
 )
 
 
-def effector(b, I, clones, gate, transform, x):
-    from . import ATTR_INDEX, _active_input, _active_output
-    y = -2600
+def effector(b, I, clones, weight):
+    from . import ATTR_INDEX, _active_input, _active_output, _mask, _transform
+    x, y = 200, -2600
+    gate = _mask(b, I, "Motion", weight, 0)
     beats = b.math("MULTIPLY", b.node("GeometryNodeInputSceneTime", (x, y)).outputs["Seconds"], I("Motion Speed"), (x + 150, y))
 
     def wiggle(salt, ly):
@@ -45,7 +46,7 @@ def effector(b, I, clones, gate, transform, x):
             keep = b.vmath("SCALE", I("Motion Turn"), loc=(x + 1650, y - 1200), scale=beats)
             value = b.switch("VECTOR", b.compare("INT", "EQUAL", kind, 2, (x + 1650, y - 1350)), value, keep, (x + 1800, y - 300 * n))
         out.append(b.vmath("SCALE", value, loc=(x + 1950, y - 300 * n), scale=gate))
-    moved = transform(clones, *out, x)
+    moved = _transform(b, clones, *out, x)
     return b.switch("GEOMETRY", I("Motion Enable"), clones, moved, (x + 450, 500))
 
 

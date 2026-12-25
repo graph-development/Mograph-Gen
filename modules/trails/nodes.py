@@ -9,7 +9,7 @@ import bpy
 
 from ..procedural_cloner import _Builder, _active_input, _active_output
 
-VERSION = 1
+VERSION = 2
 COMMON = (
     ("Start", "Int", 1, None, None, ""), ("Frames", "Int", 1, 1, None, ""), ("Paths", "Int", 1, 1, None, ""),
     ("Loop", "Bool", False, None, None, "The trail goes on over the seam of a Perfect Loop"), ("Loop Length", "Int", 100, 1, None, ""),
@@ -31,6 +31,9 @@ INPUTS = {
         ("Fade", "Float", 1.0, 0.0, 1.0, "How transparent the copies get towards the last one"),
         ("Ghost", "Bool", True, None, None, "See-through copies in one color. Turn off to keep the object's own material"),
         ("Material", "Material", None, None, None, "Material of the copies"),
+        # new in version 2: the copies of a clone look like the clone, not like its source
+        ("Cloner", "Object", None, None, None, "The Cloner this trail follows"),
+        ("Shape", "Int", 0, 0, 2, "0 the object, 1 with its own turn and size, 2 as the Cloner sees it"),
     ),
 }
 
@@ -124,6 +127,27 @@ def _tracer(b, I, geo):
     return paint.outputs[0]
 
 
+def _shapes(b, I, info):
+    """The object itself, with its own turn and size, and as the Cloner sees it (Mirror and Follow Source)."""
+    turned = b.node("GeometryNodeTransform", (650, 0))
+    for name in ("Geometry", "Rotation", "Scale"):
+        b.feed(turned.inputs[name], info.outputs[name])
+    source, cloner = b.object_info(I["Object"], (0, 0)), b.object_info(I["Cloner"], (0, -250))
+    back = b.node("FunctionNodeInvertMatrix", (200, -250))
+    b.feed(back.inputs[0], cloner.outputs["Transform"])
+    both = b.node("FunctionNodeMatrixMultiply", (400, -150))
+    b.feed(both.inputs[0], back.outputs[0])
+    b.feed(both.inputs[1], source.outputs["Transform"])
+    placed = b.node("GeometryNodeTransform", (650, -200))
+    if "Mode" in placed.inputs:                        # Blender 5: a menu input
+        placed.inputs["Mode"].default_value = "Matrix"
+    else:
+        placed.mode = "MATRIX"
+    b.feed(placed.inputs["Geometry"], info.outputs["Geometry"])
+    b.feed(placed.inputs["Transform"], both.outputs[0])
+    return [info.outputs["Geometry"], turned.outputs[0], placed.outputs[0]]
+
+
 def _echo(b, I, geo):
     line = b.node("GeometryNodeMeshLine", (-2100, 500))
     b.feed(line.inputs["Count"], b.math("MULTIPLY", I["Copies"], I["Paths"], (-2250, 400)))
@@ -152,7 +176,7 @@ def _echo(b, I, geo):
     info = b.node("GeometryNodeObjectInfo", (700, 200), transform_space="ORIGINAL")
     b.feed(info.inputs["Object"], I["Object"])
     paint = b.node("GeometryNodeSetMaterial", (900, 200))
-    b.feed(paint.inputs["Geometry"], info.outputs["Geometry"])
+    b.feed(paint.inputs["Geometry"], b.index_switch("GEOMETRY", I["Shape"], _shapes(b, I, info), (850, 350)))
     b.feed(paint.inputs["Selection"], I["Ghost"])
     b.feed(paint.inputs["Material"], I["Material"])
     share = b.math("DIVIDE", number, I["Copies"], (900, 0))
@@ -183,6 +207,30 @@ def _build(tree, kind):
     b.feed(out.inputs["Geometry"], result)
 
 
+def upgrade():
+    """Bring trees of an older version up to date in place. They look the same until the trail is recorded again."""
+    for tree in bpy.data.node_groups:
+        kind = tree.get("mf_trail")
+        if kind and tree.get("mf_trail_version") != VERSION and not tree.library:
+            have = {item.name for item in tree.interface.items_tree if item.item_type == "SOCKET" and item.in_out == "INPUT"}
+            _sockets(tree, [spec for spec in COMMON + INPUTS[kind] if spec[0] not in have])
+            tree.nodes.clear()
+            _build(tree, kind)
+            tree["mf_trail_version"] = VERSION
+
+
+def _sockets(tree, specs):
+    for name, sort, default, low, high, tip in specs:
+        sock = tree.interface.new_socket(name=name, in_out="INPUT", socket_type="NodeSocket" + sort)
+        sock.description = tip
+        if default is not None:
+            sock.default_value = default
+        if low is not None:
+            sock.min_value = low
+        if high is not None:
+            sock.max_value = high
+
+
 def group(kind):
     for tree in bpy.data.node_groups:
         if tree.get("mf_trail") == kind and tree.get("mf_trail_version") == VERSION and not tree.library:
@@ -191,15 +239,7 @@ def group(kind):
     try:
         for io in ("INPUT", "OUTPUT"):
             tree.interface.new_socket(name="Geometry", in_out=io, socket_type="NodeSocketGeometry")
-        for name, sort, default, low, high, tip in COMMON + INPUTS[kind]:
-            sock = tree.interface.new_socket(name=name, in_out="INPUT", socket_type="NodeSocket" + sort)
-            sock.description = tip
-            if default is not None:
-                sock.default_value = default
-            if low is not None:
-                sock.min_value = low
-            if high is not None:
-                sock.max_value = high
+        _sockets(tree, COMMON + INPUTS[kind])
         _build(tree, kind)
         tree["mf_trail"], tree["mf_trail_version"] = kind, VERSION
         return tree

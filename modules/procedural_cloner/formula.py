@@ -264,7 +264,12 @@ def on_formula_update(cfg, _context):
         cfg.formula_error = ""
     mod = get_modifier(obj)
     if mod is not None:
-        build(mod.node_group, cfg.formula)
+        nt = mod.node_group
+        if nt.library is not None or nt.users - nt.use_fake_user > 1:       # a duplicated cloner still shares it with the first one
+            nt = nt.copy()
+            nt.name, nt["mf_formula_owner"] = f"Cloner Formula ({obj.name})", obj.name
+            mod.node_group = nt
+        build(nt, cfg.formula)
         obj.update_tag()
 
 

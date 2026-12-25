@@ -11,6 +11,7 @@ import bpy
 from bpy.app.handlers import persistent
 from bpy.props import (
     BoolProperty,
+    CollectionProperty,
     EnumProperty,
     FloatProperty,
     FloatVectorProperty,
@@ -18,7 +19,7 @@ from bpy.props import (
     PointerProperty,
     StringProperty,
 )
-from bpy.types import Menu, Node, NodeSocket, NodeTree, Operator, Panel
+from bpy.types import Menu, Node, NodeSocket, NodeTree, Operator, Panel, PropertyGroup
 from mathutils import Vector
 
 
@@ -338,6 +339,8 @@ def evaluate_all_parameter_trees(scene=None, frame_changed=False):
     try:
         for ng in trees:
             try:
+                if ng.compiled_record and ng.compiled_name != ng.name:
+                    _owns_drivers(ng)                       # it was renamed: remember that before somebody copies it
                 _evaluate_single_tree(ng, scene, written, frame_changed)
             except Exception as exc:  # keep one broken graph from stopping the rest
                 print(f"Visual Parameter Linker: error in '{ng.name}': {exc}")
@@ -614,7 +617,8 @@ def _apply_property_output(node, read_float, read_vector, linked, written):
     if linked(node, "Vector") and _is_vector(current):
         idx = node.index if node.index < len(current) else -1
         vec = read_vector(node, "Vector")
-        changed = write_value(id_data, path, idx, vec[idx] if idx >= 0 else vec)
+        # A color has a 4th number (alpha) and a vector only has 3: it gets their average, like a single number does.
+        changed = write_value(id_data, path, idx, vec if idx < 0 else vec[idx] if idx < 3 else as_float(vec))
     elif linked(node, "Value"):
         changed = write_value(id_data, path, node.index if _is_vector(current) else -1,
                               read_float(node, "Value"))
@@ -956,7 +960,7 @@ class _Compiler:
                 if is_vec and _resolve_link_source(node.inputs["Vector"]) is not None:
                     idxs = [node.index] if 0 <= node.index < len(current) else range(min(3, len(current)))
                     yield node, "Vector", node.id_type, id_data, path, [
-                        (i, (lambda i=i, n=node: self.input(n, "Vector", i))) for i in idxs]
+                        (i, (lambda i=i, n=node: self.input(n, "Vector", i if i < 3 else None))) for i in idxs]
                 elif _resolve_link_source(node.inputs["Value"]) is not None:
                     idxs = ([node.index] if node.index >= 0 else range(len(current))) if is_vec else [-1]
                     yield node, "Value", node.id_type, id_data, path, [
@@ -981,12 +985,39 @@ def _load_record(tree):
     return data
 
 
+def _driven(tree, entry, id_type, name):
+    """The object of one line of the record, also when it was renamed after the compile."""
+    at = entry.get("id", -1)
+    return tree.compiled_ids[at].data if 0 <= at < len(tree.compiled_ids) else find_id(id_type, name)
+
+
+def _owns_drivers(tree):
+    """A copy of a compiled graph has the same record, but the drivers belong to the graph that made them."""
+    if not tree.compiled_record:
+        return False
+    twins = [t for t in bpy.data.node_groups if t.bl_idname == TREE_IDNAME and t.compiled_record == tree.compiled_record]
+    first = next((t for t in twins if t.compiled_name == t.name), twins[0])
+    if len(twins) == 1 and tree.compiled_name != tree.name:
+        tree.compiled_name = tree.name                      # it was renamed
+    return first == tree
+
+
+def _forget_record(tree):
+    tree.compiled_record = ""
+    tree.compiled_name = ""
+    tree.compiled_ids.clear()
+    tree.compile_dirty = False
+
+
 def remove_compiled_drivers(tree):
     """Delete every driver and helper property this tree's compile created."""
+    if not _owns_drivers(tree):
+        _forget_record(tree)
+        return 0
     data = _load_record(tree)
     removed = 0
     for d in data["drivers"]:
-        id_data = find_id(d["t"], d["n"])
+        id_data = _driven(tree, d, d["t"], d["n"])
         if id_data is not None and _find_driver(id_data, d["p"], d["i"]) is not None:
             try:
                 id_data.driver_remove(d["p"], d["i"])
@@ -994,7 +1025,7 @@ def remove_compiled_drivers(tree):
             except (TypeError, RuntimeError):
                 pass
     for p in data["props"]:
-        scene = bpy.data.scenes.get(p["scene"])
+        scene = _driven(tree, p, "SCENE", p["scene"])
         if scene is not None:
             try:
                 scene.driver_remove(_quote(p["key"]))
@@ -1002,8 +1033,7 @@ def remove_compiled_drivers(tree):
                 pass
             if p["key"] in scene:
                 del scene[p["key"]]
-    tree.compiled_record = ""
-    tree.compile_dirty = False
+    _forget_record(tree)
     return removed
 
 
@@ -1012,7 +1042,12 @@ def compile_tree(tree, scene):
     remove_compiled_drivers(tree)
     comp = _Compiler(tree, scene)
     ours = set()
-    drivers, skipped = [], []
+    drivers, skipped, ids = [], [], []
+
+    def number(id_data):
+        if id_data not in ids:
+            ids.append(id_data)
+        return ids.index(id_data)
 
     for node, sock, id_type, id_data, path, builders in list(comp.channels()):
         label = f"{node.name} > {sock}"
@@ -1031,17 +1066,21 @@ def compile_tree(tree, scene):
                 fc = id_data.driver_add(path, idx) if idx >= 0 else id_data.driver_add(path)
                 comp.setup_driver(fc, expr)
                 ours.add((id_data.as_pointer(), path, idx))
-                drivers.append({"t": id_type, "n": id_data.name, "p": path, "i": idx,
+                drivers.append({"t": id_type, "n": id_data.name, "id": number(id_data), "p": path, "i": idx,
                                 "node": node.name, "sock": sock})
         except (NotCompilable, TypeError, RuntimeError) as exc:
             skipped.append(f"{label}: {exc}")
 
     record = {
         "drivers": drivers,
-        "props": [{"scene": scene.name, "key": k} for k in comp.props],
+        "props": [{"scene": scene.name, "id": number(scene), "key": k} for k in comp.props],
         "skipped": skipped,
     }
-    tree.compiled_record = json.dumps(record) if (drivers or comp.props) else ""
+    if drivers or comp.props:
+        tree.compiled_record = json.dumps(record)
+        tree.compiled_name = tree.name
+        for id_data in ids:
+            tree.compiled_ids.add().data = id_data
     tree.compile_dirty = False
     if not tree.is_enabled:
         set_drivers_muted(tree, True)
@@ -1051,14 +1090,16 @@ def compile_tree(tree, scene):
 
 
 def set_drivers_muted(tree, muted):
+    if not _owns_drivers(tree):
+        return
     data = _load_record(tree)
     for d in data["drivers"]:
-        id_data = find_id(d["t"], d["n"])
+        id_data = _driven(tree, d, d["t"], d["n"])
         fc = _find_driver(id_data, d["p"], d["i"]) if id_data else None
         if fc is not None:
             fc.mute = muted
     for p in data["props"]:
-        scene = bpy.data.scenes.get(p["scene"])
+        scene = _driven(tree, p, "SCENE", p["scene"])
         fc = _find_driver(scene, _quote(p["key"]), -1) if scene else None
         if fc is not None:
             fc.mute = muted
@@ -1072,6 +1113,10 @@ def _on_tree_enabled(self, context):
     if self.compiled_record:
         set_drivers_muted(self, not self.is_enabled)
     evaluate_all_parameter_trees(getattr(context, "scene", None))
+
+
+class VPL_PG_Driven(PropertyGroup):
+    data: PointerProperty(type=bpy.types.ID)
 
 
 class VPL_NT_ParameterTree(NodeTree):
@@ -1091,6 +1136,8 @@ class VPL_NT_ParameterTree(NodeTree):
         default="",
         options={"HIDDEN"},
     )
+    compiled_name: StringProperty(options={"HIDDEN"})           # the graph that made the drivers, to know a copy
+    compiled_ids: CollectionProperty(type=VPL_PG_Driven, options={"HIDDEN"})      # what they drive
     compile_dirty: BoolProperty(
         name="Out of Date",
         description="The graph changed after it was compiled to drivers",
@@ -2042,6 +2089,7 @@ def _on_load_post(*_args):
 
 
 CLASSES = (
+    VPL_PG_Driven,
     VPL_NT_ParameterTree,
     VPL_SOCK_Float,
     VPL_SOCK_Vector,

@@ -5,7 +5,7 @@ import bpy
 
 from ..procedural_cloner import _Builder, _active_input, _active_output
 
-VERSION = 1
+VERSION = 2
 NAME = "MF In and Out"
 
 INPUTS = (
@@ -15,6 +15,7 @@ INPUTS = (
     ("Out Move", "Vector", (0.0, 0.0, 0.0)),
     ("Spread", "Float", 0.0), ("Order", "Int", 0), ("Reverse", "Bool", False), ("Seed", "Int", 0),
     ("Overshoot", "Float", 1.70158), ("Hide", "Bool", True),
+    ("Delay Each", "Float", 0.0),                           # new in version 2. "Spread" was the delay of all clones together
 )
 
 
@@ -53,11 +54,12 @@ def _half(b, raw, style, over, hide, move, y, leaving=False):
 
 
 def _order(b, geo, I):
-    """0 for the clone that comes first, 1 for the last one."""
+    """0 for the clone that comes first, 1 for the last one. And the number of the last one."""
     index = b.index((-2600, -600))
     count = b.node("GeometryNodeAttributeDomainSize", (-2600, -800), component="INSTANCES")
     b.feed(count.inputs[0], geo)
-    last = b.math("MAXIMUM", b.math("SUBTRACT", count.outputs["Instance Count"], 1, (-2400, -800)), 1, (-2200, -800))
+    final = b.math("SUBTRACT", count.outputs["Instance Count"], 1, (-2400, -800))
+    last = b.math("MAXIMUM", final, 1, (-2200, -800))
     one = b.math("DIVIDE", index, last, (-2000, -600))
     # Where the Cloner put the clone, before any effector moved it: the order never changes while it plays.
     home = b.node("GeometryNodeInputNamedAttribute", (-2600, -1100), data_type="FLOAT_VECTOR")
@@ -83,7 +85,7 @@ def _order(b, geo, I):
     key = b.index_switch("FLOAT", I["Order"], [
         one, share(xyz["X"], -900), share(xyz["Z"], -1200),
         share(b.vmath("DISTANCE", pos, middle, (-1900, -1500)), -1500), _active_output(chance, "Value")], (-1100, -900))
-    return b.switch("FLOAT", I["Reverse"], key, b.math("SUBTRACT", 1, key, (-950, -1100)), (-800, -900))
+    return b.switch("FLOAT", I["Reverse"], key, b.math("SUBTRACT", 1, key, (-950, -1100)), (-800, -900)), final
 
 
 def _build(tree):
@@ -91,10 +93,13 @@ def _build(tree):
     I = b.node("NodeGroupInput", (-3000, 0)).outputs
     geo = I["Geometry"]
     now = b.node("GeometryNodeInputSceneTime", (-1400, 300)).outputs["Frame"]
-    wait = b.math("MULTIPLY", _order(b, geo, I), I["Spread"], (-650, -300))
+    share, final = _order(b, geo, I)
+    # The clones are counted here, so Delay Each stays true when their number changes.
+    spread = b.math("ADD", I["Spread"], b.math("MULTIPLY", I["Delay Each"], final, (-1100, -300)), (-900, -300))
+    wait = b.math("MULTIPLY", share, spread, (-650, -300))
     came = b.math("DIVIDE", b.math("SUBTRACT", b.math("SUBTRACT", now, I["In Start"], (-900, 300)), wait, (-600, 300)),
                   I["In Length"], (-450, 300))
-    goes = b.math("SUBTRACT", b.math("SUBTRACT", I["Out End"], b.math("SUBTRACT", I["Spread"], wait, (-600, -450)), (-600, -600)),
+    goes = b.math("SUBTRACT", b.math("SUBTRACT", I["Out End"], b.math("SUBTRACT", spread, wait, (-600, -450)), (-600, -600)),
                   now, (-500, -900))
     left = b.math("DIVIDE", goes, I["Out Length"], (-450, -900))
     s_in, m_in = _half(b, b.switch("FLOAT", I["Use In"], 1.0, came, (-380, 300)), I["In Style"], I["Overshoot"], I["Hide"],
@@ -111,6 +116,20 @@ def _build(tree):
     move.inputs["Local Space"].default_value = False
     out = b.node("NodeGroupOutput", (3100, 200))
     b.feed(out.inputs["Geometry"], move.outputs[0])
+
+
+def upgrade():
+    """Bring trees of an older version up to date in place. Returns them."""
+    old = [t for t in bpy.data.node_groups if t.get("mf_in_out", VERSION) != VERSION and not t.library]
+    for tree in old:
+        have = {item.name for item in tree.interface.items_tree if item.item_type == "SOCKET" and item.in_out == "INPUT"}
+        for name, kind, default in INPUTS:
+            if name not in have:
+                tree.interface.new_socket(name=name, in_out="INPUT", socket_type="NodeSocket" + kind).default_value = default
+        tree.nodes.clear()
+        _build(tree)
+        tree["mf_in_out"] = VERSION
+    return old
 
 
 def group():

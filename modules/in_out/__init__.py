@@ -14,7 +14,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProp
 from bpy.types import Operator, PropertyGroup
 from mathutils import Matrix, Vector
 
-from .. import keys
+from .. import keys, later
 from . import nodes
 
 STYLES = (
@@ -83,6 +83,10 @@ def _build_clones(obj):
         mod = obj.modifiers.new(nodes.NAME, "NODES")
         mod.show_expanded = False
         mod.node_group = nodes.group()
+    elif mod.node_group.get("mf_in_out") != nodes.VERSION or mod.node_group.library:
+        _update_file()
+        if mod.node_group.library:
+            mod.node_group = nodes.group()
     # Right behind the cloner, in front of the deformers.
     formula = get_modifier(obj)
     front = obj.modifiers.find(formula.name if formula else MODIFIER_NAME)
@@ -96,11 +100,25 @@ def _build_clones(obj):
         "In Move": tuple(turn @ (Vector(WAY[s.in_side]) * s.distance)),
         "Use Out": s.use_out, "Out Style": _number("out_style", s), "Out End": s.out_end, "Out Length": s.out_length,
         "Out Move": tuple(turn @ (Vector(WAY[s.out_side]) * s.distance)),
-        "Spread": s.stagger * max(0, clone_count(obj) - 1), "Order": _number("order", s), "Reverse": s.reverse, "Seed": s.seed,
+        "Spread": 0.0, "Delay Each": s.stagger, "Order": _number("order", s), "Reverse": s.reverse, "Seed": s.seed,
         "Overshoot": s.overshoot, "Hide": s.hide,
     }
     for name, value in values.items():
         set_input(mod, name, float(value) if name in {"In Start", "In Length", "Out End", "Out Length"} else value)
+
+
+def _update_file(*_args):
+    """Version 1 kept the delay of all clones together. Where that is still what the panel says, keep the delay of each."""
+    from ..procedural_cloner import get_input, set_input
+    old = nodes.upgrade()
+    for obj in bpy.data.objects if old else ():
+        mod = modifier(obj) if active(obj) and is_cloner(obj) else None
+        if mod is None or mod.node_group not in old:
+            continue
+        s, count = obj.mograph_in_out, clone_count(obj)
+        if count > 1 and abs(get_input(mod, "Spread") - s.stagger * (count - 1)) < 1e-3:
+            set_input(mod, "Spread", 0.0)
+            set_input(mod, "Delay Each", s.stagger)
 
 
 def clone_count(obj):
@@ -189,6 +207,7 @@ def _build_keys(obj):
             if s.hide:
                 size += [(d - 1, base_scale, "CONSTANT", "AUTO"), (d, Vector(), "LINEAR", "AUTO")]
             loc += [(c, base_loc, kind, "EASE_IN"), (d, base_loc + _away(obj, s.out_side), "LINEAR", "AUTO")]
+    keys.own(obj)
     keys.drop(obj, *CHANNELS)
     obj.delta_location, obj.delta_scale = base_loc, base_scale
     for path, points in (("delta_location", loc), ("delta_scale", size)):
@@ -261,7 +280,8 @@ def _changed(self, _context):
                 for name in SHARED:
                     if getattr(other, name) != getattr(self, name):
                         setattr(other, name, getattr(self, name))
-        build(objs)
+        with later.slider():
+            build(objs)
     finally:
         _busy = False
 
@@ -277,6 +297,7 @@ def clear(obj):
         if mod:
             obj.modifiers.remove(mod)
         if not is_cloner(obj):
+            keys.own(obj)
             keys.drop(obj, *CHANNELS)
             obj.delta_location, obj.delta_scale = s.base_location, s.base_scale
         s.group = ""
@@ -492,9 +513,11 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Object.mograph_in_out = bpy.props.PointerProperty(type=MOGRAPH_PG_InOut)
+    later.add_update(_update_file)
 
 
 def unregister():
+    later.remove_update(_update_file)
     if hasattr(bpy.types.Object, "mograph_in_out"):
         del bpy.types.Object.mograph_in_out
     for cls in reversed(CLASSES):

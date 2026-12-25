@@ -81,9 +81,8 @@ def build(b, I, points, target, is_mirror, is_text):
     return b.switch("GEOMETRY", on, points, geo, (x + 3150, y)), on
 
 
-def tidy(b, clones, on):
+def tidy(b, clones, on, x):
     """Clones without a size are taken out at the very end, so the numbers of the others never change."""
-    x = 17000
     gone = b.node("GeometryNodeDeleteGeometry", (x, 600), domain="INSTANCE")
     b.feed(gone.inputs["Geometry"], clones)
     b.feed(gone.inputs["Selection"], b.compare("FLOAT", "LESS_THAN", b.read(SIZE, "FLOAT", (x - 300, 500)), 1e-3, (x - 150, 500)))

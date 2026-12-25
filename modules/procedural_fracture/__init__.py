@@ -14,7 +14,9 @@ from bpy.props import (
 from bpy.types import Operator, PropertyGroup
 from mathutils import Vector
 
+from .. import hidden
 
+TOOL = "procedural_fracture"
 NODE_GROUP_NAME = "ProceduralFracture_GN"
 MODIFIER_NAME = "Fracture Falloff"
 
@@ -83,7 +85,7 @@ def get_or_create_fracture_node_group(force_rebuild=False):
     Works on the shattered mesh directly: every chunk is a mesh island, its
     centre is the mean of its vertices, and the chunk is pushed, tumbled and
     shrunk around that centre by its distance to the gizmo."""
-    nt = bpy.data.node_groups.get(NODE_GROUP_NAME)
+    nt = next((g for g in bpy.data.node_groups if g.name == NODE_GROUP_NAME and g.library is None), None)
     if nt and not force_rebuild and nt.get("fracture_tree_version") == TREE_VERSION:
         return nt
 
@@ -256,20 +258,24 @@ def generate_voronoi_shards_mesh(source_obj, piece_count: int, seed: int, cell_g
         cell_bm = bmesh.new()
         cell_bm.from_mesh(base_mesh)
 
-        # Sort neighbor sites by distance so nearest planes slice first
+        # Nearest planes slice first. A plane farther away than the farthest corner of the cell cannot cut it any more.
         neighbors = sorted(
             (sites[j] for j in range(len(sites)) if j != i),
             key=lambda s: (s - site_i).length_squared,
         )
 
-        # Limit to 24 nearest Voronoi neighbors for fast, exact convex cell clipping
-        for site_j in neighbors[:24]:
+        reach = max(((v.co - site_i).length for v in cell_bm.verts), default=0.0)
+        for site_j in neighbors:
             delta = site_j - site_i
             dist = delta.length
             if dist < 1e-6:
                 continue
+            if (dist - cell_gap) * 0.5 > reach:
+                break
             normal = delta / dist
             midpoint = (site_i + site_j) * 0.5 - normal * (cell_gap * 0.5)
+            if all((v.co - midpoint).dot(normal) < 0.0 for v in cell_bm.verts):
+                continue
 
             geom_all = list(cell_bm.verts) + list(cell_bm.edges) + list(cell_bm.faces)
             if not geom_all:
@@ -289,6 +295,7 @@ def generate_voronoi_shards_mesh(source_obj, piece_count: int, seed: int, cell_g
                 cap_res = bmesh.ops.edgeloop_fill(cell_bm, edges=cut_edges)
                 for f in cap_res.get("faces", []):
                     f.material_index = interior_index
+            reach = max(((v.co - site_i).length for v in cell_bm.verts), default=0.0)
 
         if len(cell_bm.faces) > 0:
             bmesh.ops.recalc_face_normals(cell_bm, faces=cell_bm.faces)
@@ -368,13 +375,20 @@ def drop_drivers(obj, before=False):
         ad.drivers.remove(fc)
 
 
+def _sources():
+    """What the pieces in the scenes were made from. Baked pieces remember it too."""
+    return {o.procedural_fracture.source_object for o in bpy.data.objects if hidden.alive(o)}
+
+
 @persistent
-def _on_depsgraph_update(_scene, depsgraph):
+def _on_depsgraph_update(scene, depsgraph):
     for update in depsgraph.updates:
         if isinstance(update.id, bpy.types.Object):
             obj = update.id.original
             if obj.animation_data and obj.is_editable:
                 drop_drivers(obj)
+    if hidden.lost(TOOL, scene, depsgraph):
+        hidden.release_unused(TOOL, _sources())
 
 
 @persistent
@@ -382,6 +396,13 @@ def _on_load_post(*_args):
     for obj in bpy.data.objects:
         if obj.is_editable:
             drop_drivers(obj)
+            mod = obj.modifiers.get(MODIFIER_NAME)
+            if mod is not None and mod.type == "NODES" and mod.node_group is not None and mod.node_group.library is not None:
+                sync_fracture_modifier(obj)                 # it worked with the tree of a linked file: use one of this file
+    for source in _sources():                               # broken with an older version, which did not write down what it hid
+        if source is not None and source.library is None and source.hide_viewport and source.hide_render \
+                and not hidden.is_hidden(source, TOOL):
+            source.procedural_fracture.before = 0
 
 
 _HANDLERS = ((bpy.app.handlers.depsgraph_update_post, _on_depsgraph_update), (bpy.app.handlers.load_post, _on_load_post))
@@ -456,6 +477,7 @@ def on_fracture_prop_updated(self, context):
 class FRACTURE_PG_ObjectSettings(PropertyGroup):
     is_fractured: BoolProperty(default=False, options={"HIDDEN"})
     source_object: PointerProperty(name="Source Mesh", type=bpy.types.Object)
+    before: IntProperty(default=hidden.FREE, options={"HIDDEN"})     # on the source: how it was before it was hidden
 
     # Shatter Settings
     piece_count: IntProperty(
@@ -573,11 +595,11 @@ class FRACTURE_OT_ShatterMesh(Operator):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return obj is not None and obj.type == "MESH"
+        return context.mode == "OBJECT" and obj is not None and obj.type == "MESH"
 
     def execute(self, context):
         active = context.active_object
-        if active.procedural_fracture.is_fractured and active.procedural_fracture.source_object:
+        if _find_active_fractured(context) and active.procedural_fracture.source_object:
             source = active.procedural_fracture.source_object
             target_obj = active
             cfg_src = active.procedural_fracture
@@ -586,20 +608,20 @@ class FRACTURE_OT_ShatterMesh(Operator):
             target_obj = None
             cfg_src = active.procedural_fracture
 
-        impact_local = None
-        if cfg_src.use_impact_focus and cfg_src.impact_object:
-            impact_local = source.matrix_world.inverted() @ cfg_src.impact_object.matrix_world.translation
-
         # The inside faces get their own slot after all of the mesh's own materials.
         interior_index = max(1, len(source.data.materials))
-        shards_mesh = generate_voronoi_shards_mesh(
-            source,
-            piece_count=cfg_src.piece_count,
-            seed=cfg_src.shatter_seed,
-            cell_gap=cfg_src.cell_gap,
-            impact_pt_local=impact_local,
-            interior_index=interior_index,
-        )
+        with hidden.shown(source, context):
+            impact_local = None
+            if cfg_src.use_impact_focus and cfg_src.impact_object:
+                impact_local = source.matrix_world.inverted() @ cfg_src.impact_object.matrix_world.translation
+            shards_mesh = generate_voronoi_shards_mesh(
+                source,
+                piece_count=cfg_src.piece_count,
+                seed=cfg_src.shatter_seed,
+                cell_gap=cfg_src.cell_gap,
+                impact_pt_local=impact_local,
+                interior_index=interior_index,
+            )
         if not shards_mesh:
             self.report({"ERROR"}, "Could not generate Voronoi shards from empty mesh")
             return {"CANCELLED"}
@@ -634,12 +656,12 @@ class FRACTURE_OT_ShatterMesh(Operator):
             dst_cfg.use_impact_focus = cfg_src.use_impact_focus
             dst_cfg.impact_object = cfg_src.impact_object
 
-            source.hide_viewport = True
-            source.hide_render = True
+            hidden.hide(source, TOOL)
         else:
             old_mesh = target_obj.data
             target_obj.data = shards_mesh
-            bpy.data.meshes.remove(old_mesh)
+            if not old_mesh.users:                          # linked copies still show it
+                bpy.data.meshes.remove(old_mesh)
 
         nt = get_or_create_fracture_node_group(force_rebuild=False)
         mod = target_obj.modifiers.get(MODIFIER_NAME)
@@ -664,7 +686,7 @@ class FRACTURE_OT_AddFalloffGizmo(Operator):
 
     @classmethod
     def poll(cls, context):
-        return _find_active_fractured(context) is not None
+        return context.mode == "OBJECT" and _find_active_fractured(context) is not None
 
     def execute(self, context):
         obj = _find_active_fractured(context)
@@ -694,11 +716,13 @@ class FRACTURE_OT_BakeRigidBodies(Operator):
 
     @classmethod
     def poll(cls, context):
-        return _find_active_fractured(context) is not None
+        return context.mode == "OBJECT" and _find_active_fractured(context) is not None
 
     def execute(self, context):
         obj = _find_active_fractured(context)
         cfg = obj.procedural_fracture
+        if obj.data.users > 1:                              # a modifier cannot be applied to a mesh that others share
+            obj.data = obj.data.copy()
         cfg.realize_chunks = True
         sync_fracture_modifier(obj)
 

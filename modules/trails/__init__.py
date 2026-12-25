@@ -2,11 +2,11 @@
 """Tracer (a line behind what moves) and Echo Trail (copies that follow)."""
 
 import bpy
-from bpy.props import CollectionProperty, EnumProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, PropertyGroup
 from mathutils import Vector
 
-from .. import keys
+from .. import keys, later
 from ..procedural_cloner import draw_input, get_cloner_modifier, get_input, set_input
 from . import nodes
 
@@ -32,6 +32,7 @@ class MOGRAPH_PG_Trail(PropertyGroup):
     targets: CollectionProperty(type=MOGRAPH_PG_TrailTarget)
     start: IntProperty(options={"HIDDEN"})
     end: IntProperty(options={"HIDDEN"})
+    waiting: BoolProperty(options={"HIDDEN"})              # a slider is moving: record it when the slider rests
 
 
 def is_trail(obj):
@@ -99,7 +100,33 @@ def record(context, trail_objs):
         scene.frame_set(keep[0], subframe=keep[1])
         _baking = False
     for trail in trail_objs:
+        trail.mograph_trail.waiting = False
         _store(trail, paths[trail.name], first, last)
+        _look_like_target(trail)
+
+
+def _source(cloner, mod):
+    """The one object that a Cloner repeats, or None: then an Echo Trail cannot show its clones."""
+    from ..procedural_cloner import uses_collection
+    cfg = cloner.procedural_cloner
+    return None if cfg.mode == "TEXT" or uses_collection(cfg, mod) else get_input(mod, "Source Object")
+
+
+def _look_like_target(trail):
+    """The copies behind a clone have the size and the turn of its source, the way its Cloner uses them."""
+    mod, found = trail.modifiers.get(MODIFIER), targets(trail)
+    if trail.mograph_trail.kind != "ECHO" or mod is None or not found:
+        return
+    cloner = cloner_of(found[0])
+    source = _source(found[0], cloner) if cloner else None
+    if source is None:
+        return
+    placed = found[0].procedural_cloner.mode == "MIRROR" or get_input(cloner, "Follow Source")
+    values = {"Object": source, "Cloner": found[0], "Shape": 2 if placed else 1}
+    if any(get_input(mod, name) != value for name, value in values.items()):
+        for name, value in values.items():
+            set_input(mod, name, value)
+        mod.node_group = mod.node_group                    # or Blender does not see that it needs these objects now
 
 
 def _store(trail, paths, first, last):
@@ -122,6 +149,8 @@ def _store(trail, paths, first, last):
         mesh.vertices.foreach_set("co", spots)
         mesh.attributes.new("trail_rotation", "QUATERNION", "POINT").data.foreach_set("value", turns)
         mesh.attributes.new("trail_scale", "FLOAT_VECTOR", "POINT").data.foreach_set("vector", sizes)
+    for mat in trail.data.materials:
+        mesh.materials.append(mat)
     old, trail.data = trail.data, mesh
     if old.users == 0:
         bpy.data.meshes.remove(old)
@@ -180,7 +209,17 @@ def follow(objs):
     if _baking or not hasattr(bpy.types.Object, "mograph_trail"):
         return
     found = [o for o in scene.objects if is_trail(o) and any(t in objs for t in targets(o))]
-    record(bpy.context, found)
+    if found and later.waits():
+        for trail in found:
+            trail.mograph_trail.waiting = True
+        later.soon()
+    else:
+        record(bpy.context, found)
+
+
+def finish(context):
+    """The slider rests now."""
+    record(context, [o for o in context.scene.objects if is_trail(o) and o.mograph_trail.waiting])
 
 
 def set_loop(scene, on, objs=None):
@@ -211,12 +250,12 @@ def add(context, kind, objs):
         size = max(max(o.dimensions) for o in objs)
         if kind == "TRACER":
             cloner = cloner_of(objs[0])
-            source = get_input(cloner, "Source Object") if cloner else None
+            source = _source(objs[0], cloner) if cloner else None
             size = max(source.dimensions) if source else size
             set_input(mod, "Thickness", max(0.005, round(size * 0.05, 3)) if size else 0.05)
         else:
             cloner = cloner_of(objs[0])
-            set_input(mod, "Object", get_input(cloner, "Source Object") if cloner else objs[0])
+            set_input(mod, "Object", _source(objs[0], cloner) if cloner else objs[0])
         return trail
     except Exception:
         bpy.data.objects.remove(trail, do_unlink=True)
@@ -244,7 +283,7 @@ class MOGRAPH_OT_TrailAdd(Operator):
             good = []
             for obj in objs:
                 cloner = cloner_of(obj)
-                if (cloner and not get_input(cloner, "Source Object")) or (not cloner and obj.type not in SHAPES):
+                if (cloner and _source(obj, cloner) is None) or (not cloner and obj.type not in SHAPES):
                     self.report({"WARNING"}, f"{obj.name}: an Echo Trail needs a shape, or a Cloner with one Source object")
                 else:
                     good.append(obj)
@@ -288,7 +327,10 @@ class MOGRAPH_OT_TrailRemove(Operator):
         obj = bpy.data.objects.get(self.trail)
         if not is_trail(obj):
             return {"CANCELLED"}
-        mesh, mats = obj.data, [m for m in obj.data.materials if m]
+        mod = obj.modifiers.get(MODIFIER)
+        mesh, mats = obj.data, {m for m in obj.data.materials if m}
+        mats |= {get_input(mod, "Material")} if mod and get_input(mod, "Material") else set()
+        mats = [m for m in mats if m.node_tree and all(m.node_tree.nodes.get(n) for n in ("Glow", "Fade", "Alpha"))]      # only ours
         found = targets(obj)
         bpy.data.objects.remove(obj, do_unlink=True)
         for block, store in [(mesh, bpy.data.meshes)] + [(m, bpy.data.materials) for m in mats]:
@@ -323,7 +365,7 @@ def draw(layout, context, fold):
         if not context.selected_objects:
             layout.label(text="Select something that moves", icon="INFO")
         return
-    old = any(outdated(t, context.scene) for t in found)
+    old = any(not t.mograph_trail.waiting and outdated(t, context.scene) for t in found)
     row = layout.row(align=True)
     row.alert = old
     row.operator("mograph_trails.update", text="Animation Changed: Update" if old else "Update Trails", icon="FILE_REFRESH")
@@ -362,13 +404,19 @@ def draw(layout, context, fold):
 CLASSES = (MOGRAPH_PG_TrailTarget, MOGRAPH_PG_Trail, MOGRAPH_OT_TrailAdd, MOGRAPH_OT_TrailUpdate, MOGRAPH_OT_TrailRemove)
 
 
+def _update_file(*_args):
+    nodes.upgrade()
+
+
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Object.mograph_trail = PointerProperty(type=MOGRAPH_PG_Trail)
+    later.add_update(_update_file)
 
 
 def unregister():
+    later.remove_update(_update_file)
     if hasattr(bpy.types.Object, "mograph_trail"):
         del bpy.types.Object.mograph_trail
     for cls in reversed(CLASSES):

@@ -17,6 +17,8 @@ from bpy.types import Operator, PropertyGroup
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Matrix, Vector
 
+from .. import keys
+
 
 # Blender world (X right, Y forward, Z up) -> After Effects world (X right, Y down, Z into screen).
 # Both frames are right-handed, so this is a proper rotation: AE = (x, -z, y).
@@ -221,15 +223,22 @@ def _normalize(name: str) -> str:
 
 
 def classify_pass(name: str, render_base: str) -> str:
-    lowered = name.lower()
-    tokens = [t for t in re.split(r"[^a-z0-9]+", lowered) if t]
-    for role, _label, keywords, _blend, _enabled in PASS_RULES:
-        for kw in keywords:
-            if kw in tokens or (len(kw) >= 4 and kw in lowered):
-                return role
-    if not tokens or _normalize(name) == _normalize(render_base):
+    """What a pass is, from its name. "render" and "beauty" say little: render_shadow is a shadow."""
+    if _normalize(name) == _normalize(render_base):
         return "BEAUTY"
-    return "OTHER"
+    lowered = name.lower()
+    base = re.sub(r"[^a-z0-9]+$", "", render_base.lower())
+    if base and lowered.startswith(base):                  # the output name itself says nothing about the pass
+        lowered = lowered[len(base):]
+    tokens = [t for t in re.split(r"[^a-z0-9]+", lowered) if t]
+    if not tokens:
+        return "BEAUTY"
+
+    def find(roles, shortest):
+        return next((role for role, _label, keywords, _blend, _enabled in PASS_RULES if role in roles
+                     for kw in keywords if kw in tokens or (len(kw) >= shortest and kw in lowered)), None)
+    others = [rule[0] for rule in PASS_RULES if rule[0] != "BEAUTY"]
+    return find(others, 6) or find(["BEAUTY"], 4) or find(others, 4) or "OTHER"
 
 
 def render_output_dirs(scene):
@@ -396,18 +405,23 @@ def selected_cloners(view_layer, settings):
 
 
 def clone_matrices(depsgraph, cloner_names):
-    """{(cloner name, clone index): world matrix} for the current frame."""
-    out = {}
-    for inst in depsgraph.object_instances:
-        if not inst.is_instance or inst.parent is None:
-            continue
-        name = inst.parent.original.name
-        if name in cloner_names:
-            # persistent_id is the instance path, padded with INT_MAX; the clone's
-            # own index is the last real entry, which stays stable across frames.
-            path = tuple(v for v in inst.persistent_id if v != 2147483647)
-            out[(name, path)] = inst.matrix_world.copy()
-    return out
+    """{(cloner name, clone number): world matrix} for the current frame."""
+    return {(name, number): matrix for name in cloner_names
+            for number, matrix in keys.clones_of(depsgraph, bpy.data.objects[name]).items()}
+
+
+def focus_distance(cam_obj, depsgraph):
+    """How far away the camera is sharp: a Focus Object goes before the number, as in Blender."""
+    dof = cam_obj.data.dof
+    target = dof.focus_object
+    if target is None:
+        return dof.focus_distance
+    matrix = target.evaluated_get(depsgraph).matrix_world
+    bone = target.pose.bones.get(dof.focus_subtarget) if dof.focus_subtarget and target.pose else None
+    if bone is not None:
+        matrix = matrix @ target.evaluated_get(depsgraph).pose.bones[bone.name].matrix
+    view = cam_obj.matrix_world.to_3x3().col[2].normalized()
+    return abs((matrix.translation - cam_obj.matrix_world.translation).dot(view))
 
 
 def _add_key(entry, channel, t, value):
@@ -591,7 +605,7 @@ def bake_scene_data(scene, view_layer, settings) -> dict:
                     cam_eval = eval_obj.data
                     zoom = compute_ae_camera_zoom(cam_eval, res_x, res_y, pixel_aspect)
                     _add_key(entry, "zoom", t_sec, zoom)
-                    focus_dist = cam_eval.dof.focus_distance if cam_eval.dof.use_dof else 10.0
+                    focus_dist = focus_distance(eval_obj, depsgraph) if cam_eval.dof.use_dof else 10.0
                     _add_key(entry, "focus", t_sec, round(focus_dist * world_scale, 4))
                     # Aperture in pixels = focal length / f-number, in comp pixels
                     _add_key(entry, "aperture", t_sec, round(zoom / max(0.1, cam_eval.dof.aperture_fstop), 4))
@@ -616,19 +630,24 @@ def bake_scene_data(scene, view_layer, settings) -> dict:
                         entry = clone_entries[key] = {
                             "id": next_id,
                             "name": sanitize_layer_name(
-                                f"{key[0]} Clone {'-'.join(f'{v:03d}' for v in key[1][1:] or key[1])}"),
+                                f"{key[0]} Clone {key[1]:03d}"),
                             "type": "EMPTY",
                             "parent": -1,
                             "anchor": [NULL_SIZE * 0.5, NULL_SIZE * 0.5, 0.0],
                             "ch": {},
                         }
                         next_id += 1
+                        for before in frames[:frames.index(frame)]:         # it did not exist yet
+                            _add_key(entry, "scl", round((before - frame_start) / fps, 6), [0.0, 0.0, 0.0])
                     mw = mats[key]
                     pos = bl_to_ae_vector(mw.to_translation(), world_scale)
                     _add_key(entry, "pos", t_sec, [round(pos.x, 4), round(pos.y, 4), round(pos.z, 4)])
                     _add_key(entry, "ori", t_sec, bl_rot_to_ae_orientation(mw, "NULL"))
                     sc = mw.to_scale()
                     _add_key(entry, "scl", t_sec, [round(v * 100.0, 3) for v in (sc.x, sc.z, sc.y)])
+                for key, entry in clone_entries.items():
+                    if key not in mats:                                     # a clone that is not there has no size
+                        _add_key(entry, "scl", t_sec, [0.0, 0.0, 0.0])
 
             if screen_objs:
                 cam_eval = scene_cam.evaluated_get(depsgraph)

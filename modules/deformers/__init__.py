@@ -2,10 +2,13 @@
 """Deformers. The Blender modifier stack owns all animation."""
 
 import math
+from contextlib import contextmanager
+
 import bpy
 from bpy.props import EnumProperty, StringProperty
 from bpy.types import Operator
 
+from .. import later
 from ..procedural_cloner import draw_input, get_input, set_input
 from . import nodes
 
@@ -53,6 +56,19 @@ def _move(obj, mod, index):
 def cuts_modifier(obj):
     """The layer that cuts the mesh finer: Auto Subdivide, or the fixed one of older files."""
     return next((m for m in obj.modifiers if _kind(m) == "CUTS"), None)
+
+
+@contextmanager
+def _full_size(obj):
+    """Measure the clones without In and Out: at the first frame of a Pop they have no size yet."""
+    waiting = [m for m in obj.modifiers if m.type == "NODES" and m.node_group and m.node_group.get("mf_in_out") and m.show_viewport]
+    for m in waiting:
+        m.show_viewport = False
+    try:
+        yield
+    finally:
+        for m in waiting:
+            m.show_viewport = True
 
 
 def _sparse(obj):
@@ -138,7 +154,8 @@ def _add(obj, kind):
             adapter = mods.new("MF Realize Clones", "NODES")
             created.append(adapter)
             adapter.node_group = nodes.group("REALIZE")
-        size = _bounds(obj)
+        with _full_size(obj):
+            size = _bounds(obj)
         mod = mods.new("MF " + kind.title(), "NODES" if kind in NODE_KINDS else "SIMPLE_DEFORM")
         created.append(mod)
         if kind in NODE_KINDS:
@@ -181,7 +198,9 @@ class DEFORMERS_OT_Add(Operator):
             try:
                 _add(obj, self.kind)
                 count += 1
-                if auto and _sparse(obj):
+                with _full_size(obj):
+                    sparse = auto and _sparse(obj)
+                if sparse:
                     add_cuts(obj)
             except Exception as exc:
                 self.report({"WARNING"}, f"Could not deform {obj.name}: {exc}")
@@ -357,12 +376,18 @@ def draw(layout, context, _fold=None):
 CLASSES = (DEFORMERS_OT_Add, DEFORMERS_OT_Action)
 
 
+def _update_file(*_args):
+    nodes.upgrade()
+
+
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
+    later.add_update(_update_file)
 
 
 def unregister():
+    later.remove_update(_update_file)
     for cls in reversed(CLASSES):
         if cls.is_registered:
             bpy.utils.unregister_class(cls)
