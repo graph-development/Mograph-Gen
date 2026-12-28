@@ -72,7 +72,7 @@ class MOGRAPHGEN_PT_main(bpy.types.Panel):
         row = self.layout.row(align=True)
         row.menu("MOTIONFORGE_MT_starters", text="", icon="FILE_NEW")
         row.operator("motion_forge.open_preferences", text="", icon="PREFERENCES", emboss=False)
-        links.help_button(row, text="", icon="QUESTION", emboss=False)
+        links.guide_button(row, text="", icon="QUESTION", emboss=False)
 
     def draw(self, context):
         layout, settings = self.layout, context.scene.mograph_gen

@@ -230,6 +230,7 @@ class MOTIONFORGE_AP_Preferences(bpy.types.AddonPreferences):
 
         _draw_shortcuts(layout.box(), context)
         gt_updates.draw_preferences(layout)  # update-popup
+        links.guide_button(layout)
         links.help_button(layout)
 
 
