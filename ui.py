@@ -3,7 +3,7 @@
 
 import bpy
 
-from . import links
+from . import links, title_buttons
 from . import gt_updates  # update-popup
 
 CATEGORY = "Mograph Gen"
@@ -72,7 +72,7 @@ class MOGRAPHGEN_PT_main(bpy.types.Panel):
         row = self.layout.row(align=True)
         row.menu("MOTIONFORGE_MT_starters", text="", icon="FILE_NEW")
         row.operator("motion_forge.open_preferences", text="", icon="PREFERENCES", emboss=False)
-        links.guide_button(row, text="", icon="QUESTION", emboss=False)
+        title_buttons.draw(row, links.HELP_URL, links.GUIDE_URL)
 
     def draw(self, context):
         layout, settings = self.layout, context.scene.mograph_gen

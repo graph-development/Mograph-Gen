@@ -52,7 +52,7 @@ Your old projects open and look the same, also without these add-ons. Install th
 
 ## Install
 
-1. Download `Mograph_Gen_v2.0.2.zip` from the [latest release](https://github.com/graph-development/Mograph-Gen/releases/latest). **Don't unzip it.**
+1. Download `Mograph_Gen_v2.0.3.zip` from the [latest release](https://github.com/graph-development/Mograph-Gen/releases/latest). **Don't unzip it.**
 2. In Blender: **Edit › Preferences › Get Extensions › ⌄ (top right) › Install from Disk…**
 3. Choose the ZIP. Press **N** in the 3D view and open the **Mograph Gen** tab.
 

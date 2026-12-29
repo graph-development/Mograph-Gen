@@ -19,7 +19,7 @@ import traceback
 import bpy
 from bpy.props import BoolProperty, StringProperty
 
-from . import links, settings, ui
+from . import links, settings, title_buttons, ui
 from .modules import later
 from . import gt_updates  # update-popup
 
@@ -328,6 +328,7 @@ def unregister():
             pass
     _keymaps.clear()
     ui.unregister()
+    title_buttons.unregister()
     for key, *_ in reversed(MODULES):
         _disable(key)
     _errors.clear()
